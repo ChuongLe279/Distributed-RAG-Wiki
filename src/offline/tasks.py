@@ -1,9 +1,9 @@
 from __future__ import annotations
-from typing import Iterator
-from pymilvus import MilvusClient, DataType
-from sentence_transformers import SentenceTransformer
+from functools import lru_cache
+from typing import TYPE_CHECKING, Iterator
 import pandas as pd
 import numpy as np
+from pyspark import TaskContext
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, udf, trim, posexplode, length
 from pyspark.sql.types import (
@@ -16,6 +16,10 @@ from pyspark.sql.types import (
     FloatType
 )
 from pyspark.sql import DataFrame
+from pathlib import Path
+
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 def create_article_dataframe(xml_data) -> DataFrame:
     """
@@ -62,6 +66,7 @@ def create_article_dataframe(xml_data) -> DataFrame:
         col("title"),
         col("revision.text._VALUE").alias("content"),
     )
+    articles = articles.repartition(4)
 
     @udf(returnType=StringType(), useArrow=False)
     def strip_wikitext(text):
@@ -105,7 +110,14 @@ def create_chunk_dataframe(articles: DataFrame, chunk_size: int) -> DataFrame:
     )
 
             
-def embed_chunks(chunk: DataFrame, model: SentenceTransformer, batch_size: int = 32) -> DataFrame:
+@lru_cache(maxsize=1)
+def get_embedding_model(model_name: str) -> SentenceTransformer:
+    from sentence_transformers import SentenceTransformer
+
+    return SentenceTransformer(model_name)
+
+
+def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> DataFrame:
     """
     Gán thêm cột embedding cho từng chunk.
     Chunk dataframe sẽ có dạng này:
@@ -120,7 +132,9 @@ def embed_chunks(chunk: DataFrame, model: SentenceTransformer, batch_size: int =
         chunk.schema.fields + [StructField("embedding", ArrayType(FloatType()), True)]
     )
     def embedding(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
-        # Embedding
+        partition_id = TaskContext.get().partitionId() # type: ignore
+        encoded = 0
+        next_report = 0
         for pdf in iterator:
             # Bỏ qua nếu batch rỗng
             if pdf.empty:
@@ -130,6 +144,7 @@ def embed_chunks(chunk: DataFrame, model: SentenceTransformer, batch_size: int =
             texts = pdf["content"].fillna("").tolist()
 
             # Encode toàn bộ batch trong pandas DataFrame
+            model = get_embedding_model(model_name)
             embeddings = model.encode(
                 texts,
                 batch_size=batch_size,
@@ -139,6 +154,10 @@ def embed_chunks(chunk: DataFrame, model: SentenceTransformer, batch_size: int =
 
             # Gán kết quả vào cột mới (chuyển về list of floats cho Spark)
             pdf["embedding"] = embeddings.astype(np.float32).tolist()
+            encoded += len(pdf)
+            if encoded >= next_report:
+                print(f"[embed_chunks] Partition {partition_id}: {encoded} chunks encoded", flush=True)
+                next_report = encoded + 1024
             yield pdf
     
     return chunk.mapInPandas(embedding, schema=output_schema)
@@ -147,23 +166,29 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
     """
     Nhét toàn bộ cột embedding trong chunk dataframe vào vectorstore.
     """
+    from pymilvus import MilvusClient, DataType
+
     if not vector_store:
         raise ValueError("vector_store must be a Milvus URI or database path.")
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero.")
 
     # Initialize on the driver before Spark starts inserting partitions.
+    print("[index_chunk] Đang lấy embedding mẫu từ Spark...", flush=True)
     sample = chunk.select("embedding").take(1)
     if not sample:
+        print("[index_chunk] Không có chunk để ghi.", flush=True)
         return 0
     vector = sample[0]["embedding"]
     if vector is None or len(vector) == 0:
         raise ValueError("embedding must be a non-empty vector.")
     dimension = len(vector)
 
+    print(f"[index_chunk] Đang kết nối Milvus để kiểm tra collection {collection_name} (dim={dimension})...", flush=True)
     client = MilvusClient(uri=vector_store)
     try:
         if not client.has_collection(collection_name=collection_name):
+            print(f"[index_chunk] Đang tạo collection {collection_name}...", flush=True)
             schema = MilvusClient.create_schema(auto_id=True, enable_dynamic_field=False)
             schema.add_field(field_name="id", datatype=DataType.INT64, is_primary=True)
             schema.add_field(field_name="article_id", datatype=DataType.INT64)
@@ -187,6 +212,8 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
     status_schema = StructType([StructField("inserted_count", LongType(), False)])
 
     def insert_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+        partition_id = TaskContext.get().partitionId() #type: ignore
+        inserted_in_partition = 0
         # hởi tạo kết nối Milvus 1 lần duy nhất cho mỗi partition
         client = MilvusClient(uri=vector_store)
 
@@ -208,14 +235,18 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
                 )
                 inserted_in_pdf += res.get("insert_count", len(sub_batch))
 
+            inserted_in_partition += inserted_in_pdf
+            print(f"[index_chunk] Partition {partition_id} đã ghi {inserted_in_partition} vector.", flush=True)
             # 4. Yield số lượng đã insert của batch này để giải phóng RAM và tiếp tục batch kế
             yield pd.DataFrame({"inserted_count": [inserted_in_pdf]})
 
         client.close()
 
     result_df = chunk.mapInPandas(insert_partition, schema=status_schema)
+    print(f"[index_chunk] Bắt đầu ghi các partition vào {collection_name}...", flush=True)
     total_inserted = result_df.agg({"inserted_count": "sum"}).collect()[0][0]
 
+    print(f"[index_chunk] Hoàn tất, đã ghi {total_inserted or 0} vector.", flush=True)
     return total_inserted or 0
 
 
@@ -252,4 +283,5 @@ def validate_chunk(chunk: DataFrame):
         raise ValueError("Trùng khóa (article_id, revision_id, chunk_index).")
 
 def create_delta_lake_table(dataframe: DataFrame, save_path: str) -> None:
+    Path(save_path).mkdir(parents=True, exist_ok=True)
     dataframe.write.format("delta").mode("overwrite").save(save_path)
