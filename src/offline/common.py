@@ -3,7 +3,6 @@ from pyspark import StorageLevel
 from pyspark.sql import DataFrame
 from sentence_transformers import SentenceTransformer
 import offline.tasks as tasks
-from pathlib import Path
 
 
 @dataclass
@@ -54,10 +53,11 @@ class CommonPipeline:
 
     def create_delta_lake_table(self, article: DataFrame, chunk: DataFrame) -> None:
         """Tạo bảng delta table cho cả article và chunk."""
-        base_path = Path(self.delta_lake_path)
-        tasks.create_delta_lake_table(article, str(base_path / "articles"))
+        # Ghép chuỗi thay vì dùng Path: Path biến "s3a://lakehouse" thành "s3a:/lakehouse", Spark không ghi được.
+        base_path = self.delta_lake_path.rstrip("/")
+        tasks.create_delta_lake_table(article, f"{base_path}/articles")
         print(f"Đã tạo bảng delta lake cho article")
-        tasks.create_delta_lake_table(chunk, str(base_path / "chunks"))
+        tasks.create_delta_lake_table(chunk, f"{base_path}/chunks")
         print(f"Đã tạo bảng delta lake cho chunk")
 
     def run(self):
