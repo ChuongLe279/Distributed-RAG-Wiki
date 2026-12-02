@@ -50,3 +50,6 @@ class metrics:
 
     def load_balance(self):
         raise NotImplementedError
+
+    def print_all_metric(self):
+        raise NotImplementedError
