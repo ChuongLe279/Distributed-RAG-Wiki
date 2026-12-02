@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hỏi đáp Wikipedia</title>
+  <link rel="stylesheet" href="../frontend/css/style.css">
+  <script defer src="../frontend/js/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <span class="book" aria-hidden="true"></span>
+    <h1>Hỏi đáp Wikipedia</h1>
+  </header>
+  <main>
+    <form id="search">
+      <textarea id="question" aria-label="Câu hỏi của bạn" rows="4" maxlength="4000" required></textarea>
+      <div class="actions">
+        <button type="submit">Gửi câu hỏi</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+    <section id="result" hidden>
+      <h2>Câu trả lời</h2>
+      <p id="answer"></p>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,0 +1,68 @@
+:root {
+  font: 100%/1.6 "Segoe UI", Roboto, sans-serif;
+  color: #212622;
+  background: #fafbf8;
+  --accent: #325c47;
+  --line: #cdd3ca;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.masthead {
+  margin: 0 clamp(1.25rem, 6vw, 7rem);
+  padding: 1.35rem 0;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: .8rem;
+  font-weight: 600;
+}
+.book { display: flex; gap: 2px; color: var(--accent); }
+.book::before, .book::after {
+  content: "";
+  width: .65rem;
+  height: 1rem;
+  background: currentColor;
+  transform: skewY(13deg);
+}
+.book::after { transform: skewY(-13deg); }
+main {
+  width: min(44rem, calc(100% - 2.5rem));
+  margin: clamp(3rem, 10vh, 7rem) auto 4rem;
+}
+h1 { margin: 0; font: inherit; }
+textarea {
+  display: block;
+  width: 100%;
+  min-height: 5.8rem;
+  padding: 1rem;
+  resize: none;
+  background: white;
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  font: inherit;
+  font-size: clamp(1.1rem, 2.4vw, 1.4rem);
+}
+.actions {
+  display: flex;
+  align-items: center;
+  padding: .85rem 0 1.25rem;
+}
+button {
+  margin-left: auto;
+  padding: .7rem 1.4rem;
+  border: 0;
+  border-radius: 2rem;
+  background: #233b2d;
+  color: white;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover { background: var(--accent); }
+button:disabled { opacity: .65; cursor: wait; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#status { color: var(--accent); margin: 1rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+#result { padding-top: .75rem; }
+h2 { margin: 0 0 .8rem; font-size: 2rem; }
+#answer { margin: 0; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
