@@ -1,0 +1,9 @@
+# Ghi đè cấu hình mặc định của Milvus 2.5 (mount vào /milvus/configs/user.yaml).
+minio:
+  bucketName: milvus
+dataCoord:
+  segment:
+    maxSize: 1024          # MB; ngưỡng merge 1 GB như bài báo Milvus
+  enableCompaction: true
+  compaction:
+    enableAutoCompaction: true

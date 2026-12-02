@@ -1,5 +1,21 @@
 name: distributed-rag-wiki
 
+x-app-image: &app-image
+  image: wiki-rag-app:py311-spark420
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+
+x-app-env: &app-env
+  KAFKA_BOOTSTRAP: kafka:9092
+  DELTA_ROOT: s3a://lakehouse
+  MILVUS_URI: http://milvus:19530
+  SPARK_MASTER: spark://spark-master:7077
+  HF_HOME: /root/.cache/huggingface
+  WIKI_CONTACT: ${WIKI_CONTACT:-}
+  # Code của nhánh streaming nằm ở src/offline/kafka_producer; thêm src để import được code nhánh batch (offline.*).
+  PYTHONPATH: /opt/app/src/offline/kafka_producer:/opt/app/src
+
 services:
   kafka:
     image: apache/kafka:3.7.2
@@ -69,5 +85,115 @@ services:
       - .:/opt/app
     command: ["sleep", "infinity"]
 
+  minio:
+    # Image MinIO chính thức đã bị gỡ khỏi Docker Hub; dùng bản build của Chainguard, ghim theo digest.
+    image: cgr.dev/chainguard/minio@sha256:96b6cf3e14084d3427ec46de10c2873af61b945ad9272eec266cfc8df551cba5
+    mem_limit: 512m
+    user: "0:0"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: ["server", "/minio_data", "--console-address", ":9001"]
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/minio_data
+
+  minio-init:
+    image: cgr.dev/chainguard/minio-client@sha256:2e433473835685d7daf6a266dbbf44fc9d5479b24cb351b7d170492f4fe971d4
+    mem_limit: 128m
+    depends_on:
+      - minio
+    environment:
+      MC_HOST_local: http://minioadmin:minioadmin@minio:9000
+    command: ["mb", "--ignore-existing", "local/lakehouse", "local/milvus"]
+    restart: on-failure
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    mem_limit: 256m
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcd-data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  milvus:
+    image: milvusdb/milvus:v2.5.27
+    mem_limit: 1792m
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      MINIO_REGION: us-east-1
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - milvus-data:/var/lib/milvus
+      - ./milvus.yaml:/milvus/configs/user.yaml:ro
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  spark-master:
+    <<: *app-image
+    mem_limit: 384m
+    environment:
+      <<: *app-env
+      SPARK_DAEMON_MEMORY: 256m
+    command: ["spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "8080:8080"
+
+  spark-worker:
+    <<: *app-image
+    mem_limit: 3584m
+    environment:
+      <<: *app-env
+      SPARK_DAEMON_MEMORY: 256m
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "4", "--memory", "2500m"]
+    depends_on:
+      - spark-master
+    volumes:
+      - .:/opt/app
+      - hf-cache:/root/.cache/huggingface
+
+  app:
+    <<: *app-image
+    mem_limit: 2048m
+    environment:
+      <<: *app-env
+    working_dir: /opt/app/src/offline/kafka_producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    volumes:
+      - .:/opt/app
+      - hf-cache:/root/.cache/huggingface
+
 volumes:
   kafka-data:
+  minio-data:
+  etcd-data:
+  milvus-data:
+  hf-cache:
