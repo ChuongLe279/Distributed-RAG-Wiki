@@ -6,6 +6,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
+from deltalake import DeltaTable
 
 UI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(UI.parent))
@@ -13,6 +14,9 @@ from online.retrieval import OnlineRetrieval
 
 ASSETS = {
     "/": ("page/user.html", "text/html"),
+    "/user.html": ("page/user.html", "text/html"),
+    "/dashboard.html": ("page/dashboard.html", "text/html"),
+    "/frontend/js/dashboard.js": ("frontend/js/dashboard.js", "text/javascript"),
     "/style.css": ("frontend/css/style.css", "text/css"),
     "/app.js": ("frontend/js/app.js", "text/javascript"),
     "/frontend/css/style.css": ("frontend/css/style.css", "text/css"),
@@ -28,7 +32,7 @@ class QuestionHandler(BaseHTTPRequestHandler):
 
     def end_headers(self):
         origin = self.headers.get("Origin")
-        if self.path == "/ask" and origin in PREVIEW_ORIGINS:
+        if self.path in ("/ask", "/stats") and origin in PREVIEW_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         super().end_headers()
@@ -53,6 +57,17 @@ class QuestionHandler(BaseHTTPRequestHandler):
         self.reply(status, "application/json", json.dumps(payload, ensure_ascii=False).encode())
 
     def do_GET(self):
+        if self.path == "/stats":
+            delta_dir = Path(self.retrieval.parquet).parent
+            try:
+                counts = {name: DeltaTable(str(delta_dir / name)).to_pyarrow_dataset()
+                          .count_rows() for name in ("articles", "chunks")}
+            except Exception:
+                logging.exception("Could not read Delta counts")
+                self.json_reply(503, {"error": "Không đọc được số liệu từ bảng Delta."})
+                return
+            self.json_reply(200, counts)
+            return
         asset = ASSETS.get(self.path.partition("?")[0])
         if asset is None:
             self.send_error(404)
@@ -80,7 +95,7 @@ class QuestionHandler(BaseHTTPRequestHandler):
             return
         try:
             with self.model_lock:
-                answer = self.retrieval.run(question.strip())
+                result = self.retrieval.answer_with_sources(question.strip())
         except Exception as exc:
             logging.exception("Retrieval failed")
             detail = str(exc)
@@ -90,7 +105,7 @@ class QuestionHandler(BaseHTTPRequestHandler):
                     detail = detail.replace(secret, "[đã ẩn]")
             self.json_reply(503, {"error": f"Tra cứu thất bại.\n{type(exc).__name__}: {detail}"})
             return
-        self.json_reply(200, {"answer": answer})
+        self.json_reply(200, result)
 
 
 if __name__ == "__main__":

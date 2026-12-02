@@ -11,6 +11,10 @@
   <header class="masthead">
     <span class="book" aria-hidden="true"></span>
     <h1>Hỏi đáp Wikipedia</h1>
+    <nav aria-label="Điều hướng">
+      <a href="user.html" aria-current="page">Hỏi đáp</a>
+      <a href="dashboard.html">Dashboard</a>
+    </nav>
   </header>
   <main>
     <form id="search">
@@ -21,7 +25,11 @@
     </form>
     <p id="status" role="status"></p>
     <section id="result" hidden>
-      <h2>Câu trả lời</h2>
+      <div id="evidence" hidden>
+        <h2>Nguồn gửi cho Gemini</h2>
+        <ol id="sources"></ol>
+      </div>
+      <h2>Câu trả lời của Gemini</h2>
       <p id="answer"></p>
     </section>
   </main>

@@ -35,6 +35,31 @@ form.addEventListener("submit", async (event) => {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
+    const sources = document.querySelector("#sources");
+    sources.replaceChildren();
+    for (const source of data.sources) {
+      const item = document.createElement("li");
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      const date = source.created_at
+        ? new Date(source.created_at).toLocaleDateString("vi-VN", {timeZone: "UTC"})
+        : "Chưa có trong Delta";
+      summary.textContent = `Article ID ${source.article_id} · Ngày tạo: ${date}`;
+      const origin = document.createElement("p");
+      origin.textContent = `${source.methods.join(" + ")} · Chunk ${source.chunk_id}`;
+      const excerpt = document.createElement("blockquote");
+      excerpt.textContent = source.excerpt;
+      details.append(summary, origin, excerpt);
+      if (source.first_revision_id) {
+        const link = document.createElement("a");
+        link.href = `https://en.wikipedia.org/w/index.php?oldid=${source.first_revision_id}`;
+        link.textContent = "Xem bản sửa đổi đầu tiên";
+        details.append(link);
+      }
+      item.append(details);
+      sources.append(item);
+    }
+    document.querySelector("#evidence").hidden = !data.sources.length;
     document.querySelector("#answer").textContent = data.answer;
     result.hidden = false;
     statusLine.textContent = "Đã có câu trả lời.";

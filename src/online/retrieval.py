@@ -121,7 +121,7 @@ class OnlineRetrieval:
             for i, (question, answer) in enumerate(zip(questions, answers), start=1)
         )
 
-    def retrieve_and_rag(self, question: str, *, verbose: bool = False) -> str:
+    def answer_with_sources(self, question: str, *, verbose: bool = False) -> dict:
         question = question.strip()
         if not question:
             raise ValueError("question must contain text")
@@ -132,15 +132,43 @@ class OnlineRetrieval:
             print("\n5 câu hỏi mở rộng")
             for number, query in enumerate(queries[1:], start=1):
                 print(f"{number}. {query}", flush=True)
-        ranked = self.reciprocal_rank_fusion(self.lexical_search(queries) + self.semantic_search(queries))
+        lexical = self.lexical_search(queries)
+        semantic = self.semantic_search(queries)
+        ranked = self.reciprocal_rank_fusion(lexical + semantic)[:self.top_k]
         if not ranked:
-            return "No matching Wikipedia excerpts were found."
+            return {"answer": "No matching Wikipedia excerpts were found.", "sources": []}
+        lexical_ids = {doc.metadata["chunk_id"] for hits in lexical for doc in hits}
+        semantic_ids = {doc.metadata["chunk_id"] for hits in semantic for doc in hits}
+        dates_path = str(Path(self.parquet).with_name("article_creation"))
+        dates = {}
+        if DeltaTable.is_deltatable(dates_path):
+            ids = list({doc.metadata["article_id"] for doc, _ in ranked})
+            rows = DeltaTable(dates_path).to_pyarrow_table(filters=[("article_id", "in", ids)])
+            dates = {row["article_id"]: row for row in rows.to_pylist()}
+        sources = []
+        for doc, _ in ranked:
+            meta = doc.metadata
+            first = dates.get(meta["article_id"], {})
+            methods = []
+            if meta["chunk_id"] in lexical_ids:
+                methods.append("Delta · TF-IDF")
+            if meta["chunk_id"] in semantic_ids:
+                methods.append("Milvus · BGE")
+            sources.append({**meta, "created_at": first.get("created_at"),
+                            "first_revision_id": first.get("first_revision_id"),
+                            "methods": methods, "excerpt": doc.page_content})
         context = "\n\n".join(
-            f"[{doc.metadata['chunk_id']}] {doc.page_content}" for doc, _ in ranked[:self.top_k]
+            f"[{doc.metadata['chunk_id']}] {doc.page_content}" for doc, _ in ranked
         )
         if verbose:
+            for source in sources:
+                print(f"Article {source['article_id']} | Created: {source['created_at'] or 'unknown'}", flush=True)
             print(f"\nCác đoạn văn liên quan\n{context}", flush=True)
-        return self.gemini_answering(self.answer_template.format(question=question, context=context))
+        answer = self.gemini_answering(self.answer_template.format(question=question, context=context))
+        return {"answer": answer, "sources": sources}
+
+    def retrieve_and_rag(self, question: str, *, verbose: bool = False) -> str:
+        return self.answer_with_sources(question, verbose=verbose)["answer"]
 
     def gemini_answering(self, doc: str) -> str:
         from google import genai

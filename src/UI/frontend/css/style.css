@@ -66,3 +66,16 @@ button:disabled { opacity: .65; cursor: wait; }
 #result { padding-top: .75rem; }
 h2 { margin: 0 0 .8rem; font-size: 2rem; }
 #answer { margin: 0; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; }
+.masthead { flex-wrap: wrap; }
+nav { display: flex; gap: .35rem; margin-left: auto; }
+nav a { color: var(--accent); padding: .35rem .8rem; border-radius: 2rem; text-decoration: none; }
+nav a[aria-current], nav a:hover { background: #e4eee5; }
+.dashboard-title { font-size: clamp(1.55rem, 4vw, 2rem); font-weight: 600; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 1.5rem; }
+.metrics div { border-top: 1px solid var(--line); padding-top: 1rem; }
+.metrics dd { margin: 0; font-size: 3rem; font-weight: 600; color: var(--accent); }
+#sources { padding-left: 1.5rem; margin-bottom: 2rem; }
+#sources li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
+summary { cursor: pointer; font-weight: 600; }
+blockquote { margin: .6rem 0; border-left: 2px solid var(--line); padding-left: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+details a { color: var(--accent); }

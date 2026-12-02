@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · Hỏi đáp Wikipedia</title>
+  <link rel="stylesheet" href="../frontend/css/style.css">
+  <script defer src="../frontend/js/dashboard.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <span class="book" aria-hidden="true"></span>
+    <span>Hỏi đáp Wikipedia</span>
+    <nav aria-label="Điều hướng">
+      <a href="user.html">Hỏi đáp</a>
+      <a href="dashboard.html" aria-current="page">Dashboard</a>
+    </nav>
+  </header>
+  <main>
+    <h1 class="dashboard-title">Dữ liệu trong Delta Lake</h1>
+    <dl class="metrics">
+      <div><dt>Bài viết (articles)</dt><dd id="articles">—</dd></div>
+      <div><dt>Đoạn văn (chunks)</dt><dd id="chunks">—</dd></div>
+    </dl>
+    <p id="status" role="status">Đang đọc bảng Delta…</p>
+  </main>
+</body>
+</html>
