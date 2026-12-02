@@ -17,7 +17,7 @@ class CommonPipeline:
     """    
     article: DataFrame
     model_name: str
-    collection_name: str = "wiki_chunks"
+    collection_name: str = "wiki_chunks_v2"
     vector_store: str = ""
     delta_lake_path: str = ""
     embedding_batch_size: int = 32
@@ -60,7 +60,7 @@ class CommonPipeline:
             metrics = Observation()
             rows_to_write = frame.observe(metrics, count("*").alias("rows"))
             tasks.create_delta_lake_table(rows_to_write, str(base_path / table_name))
-            print(f"Bảng {table_name}: {metrics.get['rows']:,} dòng, {len(frame.columns)} cột", flush=True)
+            print(f"Table {table_name}: {metrics.get['rows']:,} rows, {len(frame.columns)} columns", flush=True)
 
     def run(self):
         persisted_frames = []

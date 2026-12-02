@@ -28,3 +28,10 @@ sentence-transformers==6.2.0
 torch==2.15.0
 diskannpy==0.7.0
 pymilvus
+
+# Online hybrid retrieval and answer generation
+deltalake
+scikit-learn
+langchain-core
+langchain-huggingface
+google-genai

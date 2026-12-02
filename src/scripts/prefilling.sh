@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export HF_HUB_OFFLINE=1
+export PYTHONIOENCODING=utf-8
 # Leave CPU time for the local Spark driver during model inference.
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$OMP_NUM_THREADS}"
@@ -9,7 +10,7 @@ cd "$(dirname "$0")/../.."
 
 xml_path="data/raw/prefilling/wiki-small.xml"
 if [[ ! -f "$xml_path" ]]; then
-    echo "Không tìm thấy $xml_path." >&2
+    echo "File not found: $xml_path" >&2
     exit 1
 fi
 
@@ -24,6 +25,17 @@ fi
 exec "$python_bin" - "$xml_path" <<'PY'
 import os
 import sys
+
+# Spark forwards worker logs as raw UTF-8 bytes to the driver's console.
+if sys.platform == "win32":
+    import atexit
+    import ctypes
+
+    console = ctypes.windll.kernel32
+    previous_code_page = console.GetConsoleOutputCP()
+    if previous_code_page and previous_code_page != 65001:
+        if console.SetConsoleOutputCP(65001):
+            atexit.register(console.SetConsoleOutputCP, previous_code_page)
 
 from delta import configure_spark_with_delta_pip
 from pyspark import SparkConf
@@ -46,6 +58,7 @@ master = os.environ.get("SPARK_MASTER") or SparkConf().get("spark.master", "loca
 builder = (
     SparkSession.builder.appName("Wikipedia Prefilling")
     .master(master)
+    .config("spark.executorEnv.PYTHONIOENCODING", os.environ["PYTHONIOENCODING"])
     .config("spark.sql.execution.arrow.maxRecordsPerBatch", str(min(32, embedding_batch_size)))
     # Windows Python workers retain this socket timeout while processing large wiki pages.
     .config("spark.python.authenticate.socketTimeout", "600s")

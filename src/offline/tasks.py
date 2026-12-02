@@ -3,9 +3,8 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Iterator
 import pandas as pd
 import numpy as np
-from pyspark import TaskContext
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, udf, trim, posexplode, length
+from pyspark.sql.functions import col, concat_ws, udf, trim, posexplode, length
 from pyspark.sql.types import (
     StructType,
     StructField,
@@ -90,7 +89,7 @@ def create_chunk_dataframe(articles: DataFrame, chunk_size: int) -> DataFrame:
     Đầu mỗi chunk sẽ được + title.
     """
     if chunk_size <= 0:
-        raise ValueError("chunk_size phải lớn hơn 0.")
+        raise ValueError("chunk_size must be greater than zero.")
     
     @udf(returnType=ArrayType(StringType()), useArrow=False)
     def split_content(content, title):
@@ -132,7 +131,6 @@ def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> Dat
         chunk.schema.fields + [StructField("embedding", ArrayType(FloatType()), True)]
     )
     def embedding(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
-        partition_id = TaskContext.get().partitionId() # type: ignore
         encoded = 0
         next_report = 0
         for pdf in iterator:
@@ -156,13 +154,13 @@ def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> Dat
             pdf["embedding"] = embeddings.astype(np.float32).tolist()
             encoded += len(pdf)
             if encoded >= next_report:
-                print(f"[embed_chunks] Partition {partition_id}: {encoded} chunks encoded", flush=True)
+                print(f"Chunks embedded in this partition: {encoded}", flush=True)
                 next_report = encoded + 1024
             yield pdf
     
     return chunk.mapInPandas(embedding, schema=output_schema)
 
-def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chunks", batch_size = 1000) -> int:
+def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chunks_v2", batch_size = 1000) -> int:
     """
     Nhét toàn bộ cột embedding trong chunk dataframe vào vectorstore.
     """
@@ -174,23 +172,23 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
         raise ValueError("batch_size must be greater than zero.")
 
     # Initialize on the driver before Spark starts inserting partitions.
-    print("[index_chunk] Đang lấy embedding mẫu từ Spark...", flush=True)
+    print("Checking the sample vector dimension...", flush=True)
     sample = chunk.select("embedding").take(1)
     if not sample:
-        print("[index_chunk] Không có chunk để ghi.", flush=True)
+        print("[index_chunk] No chunks to write.", flush=True)
         return 0
     vector = sample[0]["embedding"]
     if vector is None or len(vector) == 0:
         raise ValueError("embedding must be a non-empty vector.")
     dimension = len(vector)
 
-    print(f"[index_chunk] Đang kết nối Milvus để kiểm tra collection {collection_name} (dim={dimension})...", flush=True)
+    print(f"[index_chunk] Connecting to Milvus to check collection {collection_name} (dim={dimension})...", flush=True)
     client = MilvusClient(uri=vector_store)
     try:
         if not client.has_collection(collection_name=collection_name):
-            print(f"[index_chunk] Đang tạo collection {collection_name}...", flush=True)
-            schema = MilvusClient.create_schema(auto_id=True, enable_dynamic_field=False)
-            schema.add_field(field_name="id", datatype=DataType.INT64, is_primary=True)
+            print(f"[index_chunk] Creating collection {collection_name}...", flush=True)
+            schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
+            schema.add_field(field_name="chunk_id", datatype=DataType.VARCHAR, max_length=64, is_primary=True)
             schema.add_field(field_name="article_id", datatype=DataType.INT64)
             schema.add_field(field_name="revision_id", datatype=DataType.INT64)
             schema.add_field(field_name="chunk_index", datatype=DataType.INT64)
@@ -202,7 +200,11 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
                 collection_name=collection_name, schema=schema, index_params=index_params,
             )
         else:
-            fields = client.describe_collection(collection_name=collection_name)["fields"] # type: ignore
+            description = client.describe_collection(collection_name=collection_name)
+            fields = description["fields"] #type: ignore
+            primary = next((field for field in fields if field.get("is_primary")), {})
+            if description.get("auto_id") or primary.get("name") != "chunk_id" or primary.get("type") != DataType.VARCHAR: #type: ignore
+                raise ValueError(f"{collection_name} must use a manually assigned VARCHAR chunk_id primary key.")
             embedding_field = next((field for field in fields if field["name"] == "embedding"), None)
             if embedding_field is None or int(embedding_field.get("params", {}).get("dim", 0)) != dimension:
                 raise ValueError("Existing collection embedding dimension does not match the chunks.")
@@ -212,7 +214,6 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
     status_schema = StructType([StructField("inserted_count", LongType(), False)])
 
     def insert_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
-        partition_id = TaskContext.get().partitionId() #type: ignore
         inserted_in_partition = 0
         # hởi tạo kết nối Milvus 1 lần duy nhất cho mỗi partition
         client = MilvusClient(uri=vector_store)
@@ -229,37 +230,38 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
             inserted_in_pdf = 0
             for i in range(0, len(records), batch_size):
                 sub_batch = records[i : i + batch_size]
-                res = client.insert(
+                res = client.upsert(
                     collection_name=collection_name,
                     data=sub_batch,
                 )
-                inserted_in_pdf += res.get("insert_count", len(sub_batch))
+                inserted_in_pdf += res["upsert_count"]
 
             inserted_in_partition += inserted_in_pdf
-            print(f"[index_chunk] Partition {partition_id} đã ghi {inserted_in_partition} vector.", flush=True)
+            print(f"Vectors written to Milvus from this partition: {inserted_in_partition}", flush=True)
             # 4. Yield số lượng đã insert của batch này để giải phóng RAM và tiếp tục batch kế
             yield pd.DataFrame({"inserted_count": [inserted_in_pdf]})
 
         client.close()
 
-    result_df = chunk.mapInPandas(insert_partition, schema=status_schema)
-    print(f"[index_chunk] Bắt đầu ghi các partition vào {collection_name}...", flush=True)
+    keyed_chunks = chunk.withColumn("chunk_id", concat_ws(":", "article_id", "revision_id", "chunk_index"))
+    result_df = keyed_chunks.mapInPandas(insert_partition, schema=status_schema)
+    print(f"[index_chunk] Writing partitions to {collection_name}...", flush=True)
     total_inserted = result_df.agg({"inserted_count": "sum"}).collect()[0][0]
 
-    print(f"[index_chunk] Hoàn tất, đã ghi {total_inserted or 0} vector.", flush=True)
+    print(f"[index_chunk] Finished writing vectors. Total: {total_inserted or 0}", flush=True)
     return total_inserted or 0
 
 
 def validate_chunk(chunk: DataFrame):
     """Kiểm tra định dạng id của chunk trước khi index."""
     if chunk is None:
-        raise ValueError("Chunk DataFrame không được là None.")
+        raise ValueError("Chunk DataFrame must not be None.")
 
     required_columns = {"article_id", "revision_id", "chunk_index", "content",}
     missing_columns = required_columns - set(chunk.columns)
 
     if missing_columns:
-        raise ValueError(f"Thiếu các cột: {sorted(missing_columns)}")
+        raise ValueError(f"Missing columns: {sorted(missing_columns)}")
 
     invalid_rows = chunk.filter(
         col("article_id").isNull()
@@ -271,7 +273,7 @@ def validate_chunk(chunk: DataFrame):
     )
 
     if invalid_rows.limit(1).count() > 0:
-        raise ValueError("Chunk có ID null, chunk_index âm hoặc nội dung rỗng.")
+        raise ValueError("Found a chunk with a null ID, negative chunk_index, or empty content.")
 
     duplicate_keys = (
         chunk.groupBy("article_id", "revision_id", "chunk_index")
@@ -280,7 +282,7 @@ def validate_chunk(chunk: DataFrame):
     )
 
     if duplicate_keys.limit(1).count() > 0:
-        raise ValueError("Trùng khóa (article_id, revision_id, chunk_index).")
+        raise ValueError("Duplicate (article_id, revision_id, chunk_index) key.")
 
 def create_delta_lake_table(dataframe: DataFrame, save_path: str) -> None:
     Path(save_path).mkdir(parents=True, exist_ok=True)
