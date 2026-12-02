@@ -2,8 +2,10 @@
 # Direct dependencies based on .venv311, with DiskANN's NumPy constraint.
 
 # Distributed processing
-pyspark==4.3.0
-delta-spark
+# No Delta release supports Spark 4.3 yet: delta-spark 4.4.1 requires pyspark<=4.2.0.
+# Keep these in sync with spark.jars.packages in docker/spark-defaults.conf.
+pyspark==4.2.0
+delta-spark==4.4.1
 
 # DataFrames and Parquet storage
 pandas==2.3.3
@@ -25,6 +27,9 @@ pytest==8.3.3
 # diskannpy 0.7.0 requires exactly NumPy 1.25.0.
 numpy==1.25.0
 sentence-transformers==6.2.0
+# DPR passage encoder of the streaming branch (src/offline/kafka_producer/common/dpr_encoder.py).
+transformers==5.25.0
 torch==2.15.0
 diskannpy==0.7.0
-pymilvus
+# Matches the Milvus 2.5.27 server in docker-compose.yml.
+pymilvus==2.5.18
