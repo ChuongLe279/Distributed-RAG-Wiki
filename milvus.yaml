@@ -1,4 +1,4 @@
-# Ghi đè cấu hình mặc định của Milvus 2.5 (mount vào /milvus/configs/user.yaml).
+# Ghi đè cấu hình mặc định của Milvus 3.0 (mount vào /milvus/configs/user.yaml).
 minio:
   bucketName: milvus
 dataCoord:

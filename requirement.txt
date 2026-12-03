@@ -31,5 +31,5 @@ sentence-transformers==6.2.0
 transformers==5.25.0
 torch==2.15.0
 diskannpy==0.7.0
-# Matches the Milvus 2.5.27 server in docker-compose.yml.
-pymilvus==2.5.18
+# Matches the Milvus 3.0.0 server in docker-compose.yml.
+pymilvus==3.0.4

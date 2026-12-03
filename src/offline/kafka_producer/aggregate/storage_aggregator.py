@@ -8,7 +8,7 @@ Phía Milvus: collection wiki_passages chỉ chứa vector của nhánh streamin
 src/offline/common.py) ghi vào collection riêng. Aggregator xoá vector streaming đã cũ hơn bản batch, yêu cầu Milvus
 gộp segment (compaction), ghi log trạng thái và in thống kê.
 
-Các khái niệm trong bài báo Milvus tương ứng với Milvus 2.5 như sau:
+Các khái niệm trong bài báo Milvus tương ứng với Milvus 3.0 như sau:
   - MemTable và flush: Milvus tự đóng segment đang ghi khi đủ lớn; chỉ gọi flush() khi chạy với --flush.
   - Gộp segment theo tầng: Milvus tự chạy compaction, segment tối đa 1 GB (milvus.yaml); aggregator gọi thêm compact().
   - Xoá không ghi đè tại chỗ: delete(filter=...) chỉ đánh dấu xoá, compaction mới xoá hẳn dữ liệu.
@@ -257,27 +257,16 @@ def maintain_milvus(client: Any, flush: bool = False) -> dict[str, Any]:
     return {"compaction_job": job_id, "compaction_state": state}
 
 
-def _segment_state(value: Any) -> str:
-    """Đổi mã trạng thái segment từ số sang tên, ví dụ Flushed."""
-    from pymilvus.grpc_gen import common_pb2
-
-    try:
-        return common_pb2.SegmentState.Name(int(value))
-    except (ValueError, TypeError):
-        return str(value)
-
-
 def milvus_stats(client: Any) -> dict[str, Any]:
     """Thống kê collection: số dòng, danh sách segment và dung lượng bộ nhớ đang dùng."""
     collection = ensure_collection(client)
-    connection = client._get_connection()  # MilvusClient 2.5 chưa có hàm lấy thông tin segment, nên gọi qua kết nối bên dưới
-    persistent = connection.get_persistent_segment_infos(collection)
-    loaded = connection.get_query_segment_info(collection)
+    persistent = client.list_persistent_segments(collection)
+    loaded = client.list_loaded_segments(collection)
     return {
         "entities": count_entities(client, name=collection),
         "row_count_with_deleted": int(client.get_collection_stats(collection)["row_count"]),
         "persistent_segments": [
-            {"segment_id": int(info.segmentID), "num_rows": int(info.num_rows), "state": _segment_state(info.state)}
+            {"segment_id": int(info.segment_id), "num_rows": int(info.num_rows), "state": info.state_name}
             for info in persistent
         ],
         "loaded_segments": len(loaded),
