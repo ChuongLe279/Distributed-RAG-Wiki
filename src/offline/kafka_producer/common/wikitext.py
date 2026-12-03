@@ -1,7 +1,4 @@
-"""Làm sạch wikitext theo cách bài báo DPR tiền xử lý Wikipedia (dựa trên DrQA).
-
-Các hàm ở đây là Python thuần, không phụ thuộc Spark.
-"""
+"""Làm sạch wikitext theo cách tiền xử lý Wikipedia của DPR (dựa trên DrQA). Python thuần, không cần Spark."""
 import re
 
 import mwparserfromhell
@@ -31,13 +28,10 @@ def is_redirect(wikitext: str) -> bool:
 
 
 def is_disambiguation(title: str, wikitext: str) -> bool:
-    """Kiểm tra trang định hướng: trang liệt kê các bài trùng tên.
-
-    Nhận diện qua template {{disambiguation}} và các biến thể, hoặc tiêu đề kết thúc bằng "(disambiguation)".
-    """
+    """Trang định hướng: có template {{disambiguation}} (hoặc biến thể) hay tiêu đề kết thúc bằng "(disambiguation)"."""
     if (title or "").strip().lower().endswith("(disambiguation)"):
         return True
-    # Tên template định hướng nào cũng chứa "disambig" hoặc "dab"; không có hai chuỗi này thì khỏi phân tích cả bài.
+    # Template định hướng nào cũng chứa "disambig" hoặc "dab"; không có thì khỏi phân tích.
     lowered = (wikitext or "").lower()
     if "disambig" not in lowered and "dab" not in lowered:
         return False
@@ -56,14 +50,12 @@ def _remove(code, node) -> None:
 
 
 def clean_wikitext(wikitext: str) -> str:
-    """Làm sạch wikitext: chỉ giữ các đoạn văn xuôi; bỏ bảng, infobox, template, danh sách, chú thích, ảnh,
-    category và tiêu đề mục.
+    """Chỉ giữ văn xuôi: bỏ bảng, template, danh sách, chú thích, ảnh, category và tiêu đề mục.
 
-    Kết quả: các đoạn văn nối bằng "\\n", các từ trong đoạn cách nhau đúng một dấu cách.
+    Các đoạn nối bằng "\\n", từ cách nhau một dấu cách.
     """
     text = _COMMENT.sub("", wikitext or "")
-    # Phải bỏ các dòng danh sách trước khi phân tích cú pháp: sau khi gỡ ký hiệu wiki thì không còn nhận ra
-    # dòng nào là danh sách.
+    # Bỏ dòng danh sách trước khi parse, vì gỡ ký hiệu wiki xong thì không nhận ra được nữa.
     text = "\n".join(line for line in text.split("\n") if not _LIST_LINE.match(line))
     code = mwparserfromhell.parse(text)
     for node in code.filter_templates(recursive=True):
@@ -100,10 +92,7 @@ def classify_and_clean(title: str, wikitext: str) -> tuple[str, str]:
 
 
 def split_chunks(clean_text: str, chunk_words: int = 100) -> list[str]:
-    """Cắt văn bản thành các đoạn nối tiếp nhau, không chồng lấn, mỗi đoạn ``chunk_words`` từ.
-
-    Đoạn cuối có thể ngắn hơn.
-    """
+    """Cắt văn bản thành các đoạn liên tiếp, không chồng lấn, mỗi đoạn ``chunk_words`` từ (đoạn cuối có thể ít hơn)."""
     if chunk_words <= 0:
         raise ValueError("chunk_words phải lớn hơn 0.")
     words = (clean_text or "").split()

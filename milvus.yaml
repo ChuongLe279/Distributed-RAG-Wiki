@@ -3,7 +3,7 @@ minio:
   bucketName: milvus
 dataCoord:
   segment:
-    maxSize: 1024          # MB; ngưỡng merge 1 GB như bài báo Milvus
+    maxSize: 1024          # MB
   enableCompaction: true
   compaction:
     enableAutoCompaction: true

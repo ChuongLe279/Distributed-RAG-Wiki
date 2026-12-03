@@ -4,10 +4,7 @@ from typing import Any
 
 
 def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driver_memory: str = "512m") -> Any:
-    """Tạo SparkSession.
-
-    Mỗi job chỉ dùng một phần CPU và RAM của Spark worker, để nhiều job chạy cùng lúc được.
-    """
+    """Tạo SparkSession; mỗi job chỉ lấy một phần CPU và RAM của worker để nhiều job chạy cùng lúc."""
     from pyspark.sql import SparkSession
 
     return (

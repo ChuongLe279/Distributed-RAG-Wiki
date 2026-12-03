@@ -1,18 +1,16 @@
-"""Tầng Silver: đọc Bronze, làm sạch wikitext, chia chunk, tạo embedding DPR, ghi Milvus, rồi xoá revision cũ.
+"""Tầng Silver: đọc Bronze, làm sạch, chia chunk, embed DPR, ghi Milvus rồi xoá revision cũ.
 
-Nguyên tắc: ghi revision mới xong mới xoá revision cũ, để bài viết không lúc nào biến mất khỏi kết quả tìm kiếm.
-Mỗi micro-batch chạy lần lượt:
-  1. với mỗi bài, chỉ lấy revision mới nhất trong lô; bỏ qua bài nếu đã xử lý xong một revision bằng hoặc mới hơn;
-  2. loại trang redirect và trang định hướng; làm sạch wikitext;
-  3. chia chunk và ghi vào silver/chunks;
-  4. tạo embedding và ghi vào Milvus;
-  5. xoá vector và chunk của các revision cũ hơn (revision_id < R);
+Mỗi micro-batch:
+  1. mỗi bài lấy revision mới nhất trong lô, bỏ qua nếu đã xử lý revision bằng hoặc mới hơn;
+  2. loại redirect, trang định hướng; làm sạch và chia chunk;
+  3. ghi chunk vào silver/chunks;
+  4. embed và ghi vào Milvus;
+  5. xoá vector và chunk của revision cũ (revision_id < R);
   6. ghi bài vào silver/full_article;
-  7. ghi vào silver/_article_state rằng bài đã xử lý xong revision R.
+  7. ghi vào silver/_article_state là đã xong revision R.
 
-Bước 6 và 7 nằm cuối cùng để đánh dấu "đã xong". Nếu job dừng giữa chừng, lần chạy lại sẽ xử lý lại bài đó
-từ bước 1. Chạy lại không sinh dữ liệu trùng, vì chunk_id cố định theo (bài, revision, số thứ tự), còn các
-lệnh ghi đều là ghi đè hoặc chỉ thêm dòng chưa có.
+Ghi bản mới xong mới xoá bản cũ, nên bài không lúc nào biến mất khỏi kết quả tìm kiếm. Job dừng giữa chừng thì lần sau
+làm lại bài đó; không sinh dữ liệu trùng vì chunk_id cố định và các lệnh ghi chỉ ghi đè hoặc thêm dòng chưa có.
 """
 import argparse
 from collections.abc import Callable, Iterator
@@ -74,9 +72,7 @@ def ensure_silver_tables(spark: Any) -> None:
 # UDF
 
 def _clean_udf(chunk_words: int) -> Any:
-    """Bọc classify_and_clean và split_chunks thành một pandas_udf, để làm sạch và chia chunk trong cùng một lượt
-    Python thay vì gửi văn bản sạch sang Python thêm một lần nữa.
-    """
+    """pandas_udf làm sạch và chia chunk trong cùng một lượt Python."""
     import pandas as pd
     from pyspark.sql import functions as F
 
@@ -94,10 +90,7 @@ def _clean_udf(chunk_words: int) -> Any:
 def make_embed_upsert(
     milvus_uri: str, collection: str, max_length: int, batch_size: int,
 ) -> Callable[[Iterator[Any]], Iterator[Any]]:
-    """Tạo hàm dùng với mapInPandas: tạo embedding DPR cho từng chunk rồi ghi thẳng vào Milvus từ executor.
-
-    Mỗi tiến trình Python của Spark chỉ nạp model một lần (xem get_encoder).
-    """
+    """Tạo hàm cho mapInPandas: embed DPR từng chunk rồi ghi thẳng vào Milvus từ executor."""
     def embed_upsert(batches: Iterator[Any]) -> Iterator[Any]:
         import pandas as pd
 
@@ -135,17 +128,17 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
 
     spark = batch_df.sparkSession
 
-    # 1. Với mỗi bài, lấy revision mới nhất trong lô; bỏ qua bài nếu đã xử lý xong một revision bằng hoặc mới hơn.
+    # 1. Mỗi bài lấy revision mới nhất trong lô; bỏ qua nếu đã xử lý revision bằng hoặc mới hơn.
     newest = Window.partitionBy("article_id").orderBy(F.col("revision_id").desc(), F.col("ingest_time").desc())
     latest = batch_df.withColumn("_rank", F.row_number().over(newest)).where("_rank = 1").drop("_rank")
-    # Chỉ lấy trạng thái của các bài có trong lô, để không phải shuffle cả bảng _article_state ở mỗi micro-batch.
+    # Chỉ đọc trạng thái của các bài trong lô, tránh shuffle cả bảng _article_state.
     done = (spark.read.format("delta").load(config.SILVER_STATE_PATH)
             .join(F.broadcast(batch_df.select("article_id")), "article_id", "left_semi")
             .select("article_id", F.col("revision_id").alias("done_revision")))
     todo = (latest.join(F.broadcast(done), "article_id", "left")
             .where(F.col("done_revision").isNull() | (F.col("revision_id") > F.col("done_revision"))))
 
-    # 2. Loại trang redirect, trang định hướng; làm sạch wikitext và chia chunk.
+    # 2. Loại redirect, trang định hướng; làm sạch wikitext và chia chunk.
     cleaned = (
         todo.withColumn("_c", _clean_udf(config.CHUNK_WORDS)(F.col("title"), F.col("raw_wikitext")))
         .select("article_id", "revision_id", "title", "event_time",
@@ -162,7 +155,7 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
         pairs = [(article_id, revision_id) for article_id, revision_id, _ in decisions]
         filtered_ids = [article_id for article_id, _, kind in decisions if kind != KIND_OK]
 
-        # 3. Ghi chunk vào silver/chunks. Chỉ thêm chunk chưa có, nên chạy lại không sinh dòng trùng.
+        # 3. Ghi chunk vào silver/chunks; chỉ thêm chunk chưa có.
         with_passages = cleaned.where(F.col("kind") == KIND_OK)
         chunks = (
             with_passages
@@ -178,19 +171,19 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
              .merge(chunks.alias("s"), "t.chunk_id = s.chunk_id")
              .whenNotMatchedInsertAll().execute())
 
-            # 4. Tạo embedding và ghi vào Milvus.
+            # 4. Embed và ghi vào Milvus.
             embed_upsert = make_embed_upsert(
                 config.MILVUS_URI, config.MILVUS_COLLECTION, config.ENCODER_MAX_LEN, config.ENCODER_BATCH,
             )
             upserted = (chunks.mapInPandas(embed_upsert, "upserted long")
                         .agg(F.coalesce(F.sum("upserted"), F.lit(0))).collect()[0][0])
 
-            # 5. Xoá dữ liệu của revision cũ: vector trước, chunk trong Delta sau. Bài mới tạo thì không có gì để xoá.
+            # 5. Xoá dữ liệu của revision cũ: vector trước, chunk sau.
             delete_vectors(get_client(), pairs)
             chunk_tables = [config.SILVER_CHUNK_PATH] + ([config.GOLD_CHUNK_PATH] if config.SILVER_DELETES_GOLD else [])
             delete_parquet(spark, pairs, chunk_tables)
 
-            # 6. Ghi bài vào full_article; chỉ ghi đè khi revision mới lớn hơn revision đang lưu.
+            # 6. Ghi bài vào full_article; chỉ ghi đè khi revision mới hơn.
             articles = (
                 with_passages
                 .withColumn("n_words", F.size(F.split("clean_text", "[ \n]+")))
@@ -204,7 +197,7 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
              .whenMatchedUpdateAll(condition="s.revision_id > t.revision_id")
              .whenNotMatchedInsertAll().execute())
             if filtered_ids:
-                # Bài vừa bị sửa thành redirect, trang định hướng hoặc không còn nội dung: xoá dòng full_article cũ.
+                # Bài vừa thành redirect, trang định hướng hoặc rỗng: xoá dòng full_article cũ.
                 tombstones = cleaned.where(F.col("kind") != KIND_OK).select("article_id", "revision_id")
                 (article_table.alias("t")
                  .merge(tombstones.alias("s"), "t.article_id = s.article_id AND t.revision_id < s.revision_id")
@@ -212,7 +205,7 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
         finally:
             chunks.unpersist()
 
-        # 7. Ghi lại rằng bài đã xử lý xong revision này.
+        # 7. Đánh dấu bài đã xử lý xong revision này.
         state = (cleaned.select("article_id", "revision_id", "kind")
                  .withColumn("processed_at", F.current_timestamp()))
         (DeltaTable.forPath(spark, config.SILVER_STATE_PATH).alias("t")

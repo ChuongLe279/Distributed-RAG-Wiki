@@ -1,10 +1,7 @@
-"""Hai Kafka worker (bài mới, bài được sửa), mỗi worker là một Spark Structured Streaming query.
+"""Hai Kafka worker (bài mới, bài được sửa), mỗi worker là một query Spark Structured Streaming.
 
-Mỗi worker đọc một topic, lưu vị trí đã đọc (checkpoint) riêng trên MinIO, và ghi nguyên văn message vào Bronze.
-Message lỗi được chuyển sang topic DLQ (dead-letter queue) kèm lý do; worker vẫn chạy tiếp.
-
-Worker không xoá dữ liệu cũ. Việc xoá chunk và vector của revision cũ do job Silver làm sau khi đã ghi xong
-revision mới; xem common/deletes.py.
+Worker ghi nguyên văn message vào Bronze và gửi message lỗi sang topic DLQ kèm lý do. Worker không xoá dữ liệu cũ;
+việc đó do job Silver làm (xem common/deletes.py).
 """
 import argparse
 import json
@@ -53,7 +50,7 @@ def process_batch(batch_df: Any, batch_id: int, worker_name: str) -> None:
     from pyspark.sql import functions as F
     from pyspark.sql import types as T
 
-    # useArrow: Spark gửi message sang Python theo lô Arrow thay vì pickle từng dòng, nhanh hơn với wikitext dài.
+    # useArrow: gửi dữ liệu sang Python theo lô Arrow, nhanh hơn pickle từng dòng với wikitext dài.
     reason = F.udf(dlq_reason, T.StringType(), useArrow=True)
     checked = (
         batch_df

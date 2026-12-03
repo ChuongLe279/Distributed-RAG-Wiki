@@ -13,7 +13,7 @@ ENV PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/opt/app
 
 COPY requirement.txt /tmp/requirement.txt
-# Thêm index của PyTorch để pip lấy torch bản CPU (2.15.0+cpu), nhẹ hơn nhiều so với bản CUDA trên PyPI.
+# Lấy torch bản CPU từ index của PyTorch, nhẹ hơn nhiều so với bản CUDA trên PyPI.
 RUN pip install --extra-index-url https://download.pytorch.org/whl/cpu -r /tmp/requirement.txt
 
 COPY docker/spark-defaults.conf /opt/spark-conf/spark-defaults.conf

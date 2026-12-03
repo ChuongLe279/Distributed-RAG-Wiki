@@ -58,11 +58,7 @@ def _batch_text(article_id: int, n_words: int) -> str:
 
 
 def _seed_batch_branch(spark, root: str) -> None:
-    """Giả lập nhánh batch: hai bảng Delta đúng như CommonPipeline (src/offline/common.py) ghi ra.
-
-    Chunk có title ở đầu nội dung và cột embedding của model riêng. Vector của nhánh batch nằm ở collection riêng,
-    nên không có trong wiki_passages.
-    """
+    """Giả lập nhánh batch: hai bảng Delta giống CommonPipeline ghi ra (chunk có title ở đầu, kèm embedding riêng)."""
     rng = np.random.default_rng(7)
     articles, chunks = [], []
     for article_id, revision_id, title, n_words in (BATCH_ONLY, BATCH_OLDER, BATCH_NEWER):
@@ -236,7 +232,7 @@ def test_batch_tables_with_gold_columns(spark, stream_env, monkeypatch):
 
 
 def test_tombstone_removes_batch_article_of_same_revision(spark, stream_env, monkeypatch):
-    """Nhánh batch không lọc trang định hướng: bài đã vào Gold từ batch bị gỡ khi nhánh streaming đánh dấu cùng revision."""
+    """Bài định hướng đã vào Gold từ batch bị gỡ khi nhánh streaming đánh dấu cùng revision."""
     root = stream_env["BRONZE_PATH"].rsplit("/bronze/", 1)[0]
     monkeypatch.setattr(config, "BATCH_ARTICLE_PATH", f"{root}/batch/articles")
     monkeypatch.setattr(config, "BATCH_CHUNK_PATH", f"{root}/batch/chunks")

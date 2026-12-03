@@ -1,21 +1,10 @@
-"""Aggregate: gộp dữ liệu của nhánh batch và nhánh streaming vào tầng Gold, rồi bảo trì Delta và Milvus.
+"""Aggregate: gộp nhánh batch và nhánh streaming vào Gold, rồi bảo trì Delta và Milvus.
 
-Phía Delta: với mỗi bài, chọn revision mới nhất giữa hai nhánh và ghi vào gold/full_article, gold/chunks.
-Mỗi lượt chỉ ghi những bài có revision được chọn khác với bản đang có trong Gold.
-Sau đó chạy OPTIMIZE (gom file nhỏ, sắp theo article_id) và VACUUM (xoá hẳn các file không còn dùng).
+Delta: mỗi bài giữ revision mới nhất của hai nhánh, chỉ ghi những bài khác với Gold, sau đó OPTIMIZE và VACUUM.
+Milvus: wiki_passages chỉ chứa vector streaming. Aggregator xoá vector streaming đã cũ hơn bản batch, chạy compaction
+và in thống kê.
 
-Phía Milvus: collection wiki_passages chỉ chứa vector của nhánh streaming; nhánh batch (CommonPipeline trong
-src/offline/common.py) ghi vào collection riêng. Aggregator xoá vector streaming đã cũ hơn bản batch, yêu cầu Milvus
-gộp segment (compaction), ghi log trạng thái và in thống kê.
-
-Các khái niệm trong bài báo Milvus tương ứng với Milvus 3.0 như sau:
-  - MemTable và flush: Milvus tự đóng segment đang ghi khi đủ lớn; chỉ gọi flush() khi chạy với --flush.
-  - Gộp segment theo tầng: Milvus tự chạy compaction, segment tối đa 1 GB (milvus.yaml); aggregator gọi thêm compact().
-  - Xoá không ghi đè tại chỗ: delete(filter=...) chỉ đánh dấu xoá, compaction mới xoá hẳn dữ liệu.
-  - Tạo index bất đồng bộ: index HNSW khai báo một lần lúc tạo collection, Milvus tự build index cho segment đã đóng.
-  - Snapshot isolation: tìm kiếm dùng consistency_level="Bounded" (mặc định của collection).
-
-Aggregator là tiến trình duy nhất được ghi vào các bảng Gold.
+Chỉ aggregator được ghi vào Gold.
 """
 import argparse
 import json
@@ -36,7 +25,7 @@ COMPACTION_POLL_SECONDS = 2
 COMPACTION_TIMEOUT_SECONDS = 300
 EXPORT_PAGE = 1000
 EXPORT_WRITE_ROWS = 20_000
-# Tên cột trong hai bảng Delta mà CommonPipeline (src/offline/common.py) ghi ra, khác với tên chuẩn của Gold.
+# Tên cột của CommonPipeline (src/offline/common.py) khác tên chuẩn của Gold.
 BATCH_ARTICLE_RENAMES = {"content": "clean_text"}
 BATCH_CHUNK_RENAMES = {"chunk_index": "chunk_idx", "content": "passage"}
 
@@ -44,10 +33,7 @@ BATCH_CHUNK_RENAMES = {"chunk_index": "chunk_idx", "content": "passage"}
 # Delta
 
 def _read_batch(spark: Any, path: str, renames: dict[str, str]) -> Any:
-    """Đọc một bảng của nhánh batch, đổi tên cột theo BATCH_COLUMN_MAP rồi theo ``renames``.
-
-    Chỉ đổi tên khi bảng chưa có cột mang tên chuẩn. Trả về None nếu bảng chưa tồn tại.
-    """
+    """Đọc một bảng batch, đổi tên cột về tên chuẩn (BATCH_COLUMN_MAP rồi ``renames``). Chưa có bảng thì trả None."""
     from delta.tables import DeltaTable
     from pyspark.sql import functions as F
 
@@ -76,11 +62,9 @@ def _check_batch_columns(articles: Any, chunks: Any) -> None:
 
 
 def _batch_to_gold(articles: Any, chunks: Any) -> tuple[Any, Any]:
-    """Đưa hai bảng batch về đúng cột của Gold, tính các cột còn thiếu từ dữ liệu sẵn có.
+    """Đưa hai bảng batch về cột của Gold và tính các cột còn thiếu.
 
-    Bảng của CommonPipeline không có n_words, n_chunks, updated_at, chunk_id và title của chunk: n_words đếm số từ,
-    n_chunks đếm số chunk của bài, updated_at để trống, chunk_id ghép từ article_id:revision_id:chunk_idx.
-    Passage của CommonPipeline có dạng "title\\n\\nnội dung", nên title lấy từ bảng bài và được cắt khỏi đầu passage.
+    Passage của CommonPipeline có dạng "title\\n\\nnội dung", nên title được cắt khỏi đầu passage.
     """
     from pyspark.sql import functions as F
 
@@ -108,9 +92,8 @@ def _batch_to_gold(articles: Any, chunks: Any) -> tuple[Any, Any]:
 def aggregate_delta(spark: Any) -> dict[str, Any]:
     """Gộp nhánh batch và nhánh streaming vào Gold.
 
-    Bước chọn revision chỉ đọc các cột khoá. Văn bản và chunk chỉ được đọc, ghi cho những bài có revision được chọn
-    khác với bản đang có trong Gold. Thứ tự ghi: thêm chunk của revision mới, xoá chunk của revision cũ, sau cùng
-    mới cập nhật bài. Nếu lượt chạy dừng giữa chừng, bài chưa được cập nhật nên lượt sau xử lý lại từ đầu.
+    Chỉ đọc đủ cột cho những bài cần ghi. Thứ tự ghi: thêm chunk mới, xoá chunk cũ, cập nhật bài sau cùng, nên lượt
+    chạy bị dừng giữa chừng sẽ được lượt sau làm lại.
     """
     from delta.tables import DeltaTable
     from pyspark.sql import Window
@@ -130,13 +113,12 @@ def aggregate_delta(spark: Any) -> dict[str, Any]:
         _check_batch_columns(batch_articles, batch_chunks)
         candidates = candidates.unionByName(batch_articles.select(*keys))
 
-    # Với mỗi bài, chọn revision lớn nhất. Nếu hai nhánh có cùng revision thì lấy bản của nhánh streaming.
+    # Mỗi bài chọn revision lớn nhất; cùng revision thì lấy bản streaming.
     newest = Window.partitionBy("article_id").orderBy(
         F.col("revision_id").desc(), F.when(F.col("source") == "stream", 0).otherwise(1),
     )
-    # Loại bài mà nhánh streaming đã ghi nhận là redirect, trang định hướng hoặc rỗng ở cùng revision hoặc mới hơn.
-    # keep_revision lấy revision đó cộng 1, để bước xoá (revision_id < keep_revision) gỡ được cả bản cùng revision:
-    # nhánh batch không lọc trang định hướng, nên có thể đã ghi trang đó vào Gold.
+    # Bỏ bài mà nhánh streaming đã đánh dấu redirect, định hướng hoặc rỗng ở cùng revision trở lên.
+    # Cộng 1 để bước xoá gỡ được cả bản batch cùng revision (nhánh batch không lọc trang định hướng).
     tombstones = (spark.read.format("delta").load(config.SILVER_STATE_PATH)
                   .where(F.col("kind") != "ok")
                   .select("article_id", (F.col("revision_id") + 1).alias("keep_revision")))
@@ -147,7 +129,7 @@ def aggregate_delta(spark: Any) -> dict[str, Any]:
         .drop("keep_revision")
         .persist()
     )
-    # Bài cần ghi: chưa có trong Gold, có revision mới hơn, hoặc cùng revision nhưng nay chọn bản của nhánh kia.
+    # Bài cần ghi: chưa có trong Gold, revision mới hơn, hoặc cùng revision nhưng đổi nhánh.
     gold = (spark.read.format("delta").load(config.GOLD_ARTICLE_PATH)
             .select("article_id", F.col("revision_id").alias("gold_revision"), F.col("source").alias("gold_source")))
     changed = (
@@ -171,31 +153,29 @@ def aggregate_delta(spark: Any) -> dict[str, Any]:
                 )
                 articles = articles.unionByName(batch_gold_articles)
                 chunks = chunks.unionByName(batch_gold_chunks)
-            # 1. Thêm chunk của revision được chọn. Chunk trùng chunk_id nhưng thuộc nhánh kia (hai nhánh cùng
-            #    revision) thì ghi đè.
+            # 1. Thêm chunk mới; chunk cùng chunk_id của nhánh kia thì ghi đè.
             (DeltaTable.forPath(spark, config.GOLD_CHUNK_PATH).alias("t")
              .merge(chunks.alias("s"), "t.chunk_id = s.chunk_id")
              .whenMatchedUpdateAll(condition="t.source <> s.source")
              .whenNotMatchedInsertAll().execute())
-            # 2. Xoá chunk của revision cũ hơn và chunk còn sót của nhánh kia ở cùng revision.
+            # 2. Xoá chunk của revision cũ và của nhánh kia ở cùng revision.
             (DeltaTable.forPath(spark, config.GOLD_CHUNK_PATH).alias("t")
              .merge(changed.alias("s"), "t.article_id = s.article_id")
              .whenMatchedDelete(condition="t.revision_id < s.revision_id"
                                           " OR (t.revision_id = s.revision_id AND t.source <> s.source)")
              .execute())
-            # 3. Cập nhật bài sau cùng, làm dấu "đã xong" cho bài.
+            # 3. Cập nhật bài sau cùng, đánh dấu bài đã xong.
             (DeltaTable.forPath(spark, config.GOLD_ARTICLE_PATH).alias("t")
              .merge(articles.alias("s"), "t.article_id = s.article_id")
              .whenMatchedUpdateAll(condition="s.revision_id > t.revision_id"
                                              " OR (s.revision_id = t.revision_id AND s.source <> t.source)")
              .whenNotMatchedInsertAll().execute())
-        # 4. Xoá khỏi Gold những bài đã thành redirect, trang định hướng hoặc rỗng.
+        # 4. Xoá khỏi Gold các bài đã thành redirect, trang định hướng hoặc rỗng.
         delete_parquet_df(spark, tombstones, [config.GOLD_CHUNK_PATH])
         (DeltaTable.forPath(spark, config.GOLD_ARTICLE_PATH).alias("t")
          .merge(tombstones.alias("s"), "t.article_id = s.article_id AND t.revision_id < s.keep_revision")
          .whenMatchedDelete().execute())
-        # 5. Nếu một bài có ở cả hai nhánh và bản batch mới hơn, vector của bản streaming cũ vẫn còn trong Milvus,
-        #    vì job Silver không biết revision của nhánh batch. Xoá các vector đó ở đây.
+        # 5. Xoá vector streaming của các bài có bản batch mới hơn (job Silver không biết revision của batch).
         stream_side = silver_articles.select("article_id", F.col("revision_id").alias("stream_revision"))
         superseded = [
             (row.article_id, row.revision_id)
@@ -223,14 +203,14 @@ def gold_stats(spark: Any) -> dict[str, Any]:
 
 
 def maintain_delta(spark: Any, retention_hours: int | None = None) -> None:
-    """Bảo trì hai bảng Gold: OPTIMIZE gom file nhỏ và sắp theo article_id, VACUUM xoá hẳn các file không còn dùng."""
+    """OPTIMIZE (gom file nhỏ, sắp theo article_id) rồi VACUUM hai bảng Gold."""
     from delta.tables import DeltaTable
 
     retention_hours = config.VACUUM_RETENTION_HOURS if retention_hours is None else retention_hours
     if retention_hours < 168:
-        # Delta mặc định không cho VACUUM xoá file mới hơn 7 ngày. Chỉ tắt kiểm tra này khi retention_hours dưới 168.
+        # Delta chặn VACUUM file mới hơn 7 ngày; chỉ tắt kiểm tra khi retention_hours nhỏ hơn mức đó.
         spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
-    # Ghi mỗi lần VACUUM vào lịch sử bảng để sau này kiểm tra lại được.
+    # Ghi các lần VACUUM vào lịch sử bảng.
     spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
     for path in (config.GOLD_ARTICLE_PATH, config.GOLD_CHUNK_PATH):
         table = DeltaTable.forPath(spark, path)
@@ -241,7 +221,7 @@ def maintain_delta(spark: Any, retention_hours: int | None = None) -> None:
 # Milvus
 
 def maintain_milvus(client: Any, flush: bool = False) -> dict[str, Any]:
-    """Yêu cầu Milvus gộp segment (compaction), chờ xong và trả về trạng thái."""
+    """Chạy compaction cho collection, chờ xong và trả về trạng thái."""
     collection = ensure_collection(client)
     if flush:
         client.flush(collection)
@@ -277,10 +257,9 @@ def milvus_stats(client: Any) -> dict[str, Any]:
 # sharding
 
 def export_shard(shard_id: int, out_path: str, spark: Any | None = None, client: Any | None = None) -> dict[str, int]:
-    """Xuất dữ liệu của một shard ra Parquet, để sau này nạp vào các node phân tán.
+    """Xuất một shard ra Parquet để nạp vào các node phân tán.
 
-    Ghi ba thư mục dưới ``out_path``: full_article và chunks (lấy từ Gold), vectors (chunk_id và embedding,
-    lấy từ Milvus, nên chỉ có vector của nhánh streaming).
+    Ghi full_article và chunks (từ Gold), vectors (từ Milvus, nên chỉ có vector streaming) dưới ``out_path``.
     """
     import numpy as np
     import pandas as pd
@@ -302,8 +281,8 @@ def export_shard(shard_id: int, out_path: str, spark: Any | None = None, client:
         output_fields=["chunk_id", "article_id", "revision_id", "shard_id", "embedding"],
         consistency_level="Strong",
     )
-    # Gom nhiều trang rồi mới ghi, thay vì một job Spark và một file Parquet nhỏ cho mỗi trang. Vector giữ dạng numpy
-    # và chuyển sang Spark qua Arrow, tốn ít RAM hơn nhiều so với list float của Python.
+    # Gom nhiều trang rồi mới ghi, để không phải chạy một job Spark cho mỗi trang. Vector để dạng numpy, chuyển sang
+    # Spark qua Arrow cho đỡ tốn RAM.
     arrow = "spark.sql.execution.arrow.pyspark.enabled"
     arrow_before = spark.conf.get(arrow, "false")
     spark.conf.set(arrow, "true")

@@ -30,10 +30,7 @@ MILVUS_METRIC = "IP"
 
 
 def make_chunk_id(article_id: int, revision_id: int, chunk_idx: int) -> str:
-    """Tạo chunk_id từ article_id, revision_id và số thứ tự chunk.
-
-    Cùng đầu vào luôn cho cùng một ID, nên chạy lại pipeline không tạo ra chunk trùng.
-    """
+    """Tạo chunk_id dạng article_id:revision_id:chunk_idx; chạy lại vẫn ra cùng ID nên không sinh chunk trùng."""
     return f"{int(article_id)}:{int(revision_id)}:{int(chunk_idx)}"
 
 
@@ -93,9 +90,7 @@ def build_milvus_schema():
 
 
 def build_milvus_index_params(client):
-    """Khai báo index: HNSW (metric IP) cho embedding, INVERTED cho article_id (để xoá nhanh theo bài),
-    BM25 cho passage_sparse.
-    """
+    """Index HNSW (IP) cho embedding, INVERTED cho article_id (xoá nhanh theo bài), BM25 cho passage_sparse."""
     index_params = client.prepare_index_params()
     index_params.add_index(field_name="embedding", index_name="embedding_hnsw", index_type="HNSW",
                            metric_type=MILVUS_METRIC, params=HNSW_PARAMS)

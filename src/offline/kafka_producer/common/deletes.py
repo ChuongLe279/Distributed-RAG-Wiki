@@ -1,7 +1,7 @@
-"""Xoá dữ liệu của revision cũ sau khi revision mới của bài đã được ghi xong.
+"""Xoá dữ liệu của revision cũ sau khi revision mới đã được ghi.
 
-Điều kiện xoá luôn là ``revision_id < R``, với R là revision vừa ghi; không xoá toàn bộ dữ liệu của bài.
-Nhờ vậy revision mới không bao giờ bị xoá nhầm, kể cả khi sự kiện đến sai thứ tự hoặc job chạy lại.
+Điều kiện xoá luôn là ``revision_id < R`` (R là revision vừa ghi), nên revision mới không bị xoá nhầm, kể cả khi sự kiện
+đến sai thứ tự hoặc job chạy lại.
 """
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -21,10 +21,7 @@ def _pairs(article_revisions: Iterable[tuple[int, int]]) -> list[tuple[int, int]
 
 
 def delete_parquet_df(spark: Any, revisions_df: Any, paths: Sequence[str]) -> None:
-    """Giống delete_parquet, nhưng nhận một DataFrame gồm hai cột article_id và keep_revision.
-
-    Dùng khi danh sách bài quá lớn, không nên tải hết về driver.
-    """
+    """Như delete_parquet, nhưng nhận DataFrame (article_id, keep_revision) để không phải tải danh sách về driver."""
     from delta.tables import DeltaTable
 
     for path in paths:
@@ -37,10 +34,7 @@ def delete_parquet_df(spark: Any, revisions_df: Any, paths: Sequence[str]) -> No
 
 
 def delete_parquet(spark: Any, article_revisions: Iterable[tuple[int, int]], paths: Sequence[str]) -> None:
-    """Xoá các chunk thuộc revision cũ hơn R của từng bài trong các bảng chunks (Delta) ở ``paths``.
-
-    Bảng nào chưa tồn tại thì bỏ qua.
-    """
+    """Xoá chunk thuộc revision cũ hơn R của từng bài trong các bảng Delta ở ``paths``; bỏ qua bảng chưa có."""
     pairs = _pairs(article_revisions)
     if not pairs:
         return

@@ -31,8 +31,7 @@ DELTA_ROOT = _env("DELTA_ROOT", "s3a://lakehouse").rstrip("/")
 BRONZE_PATH = _env("BRONZE_PATH", f"{DELTA_ROOT}/bronze/articles")
 SILVER_ARTICLE_PATH = _env("SILVER_ARTICLE_PATH", f"{DELTA_ROOT}/silver/full_article")
 SILVER_CHUNK_PATH = _env("SILVER_CHUNK_PATH", f"{DELTA_ROOT}/silver/chunks")
-# Đường dẫn hai bảng Delta của nhánh batch (nhánh xử lý bài cũ). Để trống nếu nhánh batch chưa có dữ liệu.
-# Với CommonPipeline (src/offline/common.py) là <delta_lake_path>/articles và <delta_lake_path>/chunks.
+# Hai bảng Delta của nhánh batch (CommonPipeline: <delta_lake_path>/articles và /chunks). Để trống thì bỏ qua.
 BATCH_ARTICLE_PATH = _env("BATCH_ARTICLE_PATH", "")
 BATCH_CHUNK_PATH = _env("BATCH_CHUNK_PATH", "")
 GOLD_ARTICLE_PATH = _env("GOLD_ARTICLE_PATH", f"{DELTA_ROOT}/gold/full_article")
@@ -61,21 +60,19 @@ WIKI_API_RATE = float(_env("WIKI_API_RATE", "1.0"))  # số lần gọi API Wiki
 
 
 def shard_id(article_id: int) -> int:
-    """Tính shard của một bài: article_id // SHARD_RANGE_SIZE. Mỗi shard chứa một khoảng article_id liên tiếp."""
+    """Shard của một bài: article_id // SHARD_RANGE_SIZE (mỗi shard là một khoảng article_id liên tiếp)."""
     return int(article_id) // SHARD_RANGE_SIZE
 
 
 # Silver
-# Bảng ghi lại revision mới nhất đã xử lý xong của từng bài, kể cả bài bị loại (redirect, trang định hướng).
-# Job Silver dùng bảng này để bỏ qua một revision cũ hơn nếu nó đến sau.
+# Revision mới nhất đã xử lý của từng bài, kể cả bài bị loại; job Silver dùng để bỏ qua revision cũ đến sau.
 SILVER_STATE_PATH = _env("SILVER_STATE_PATH", f"{DELTA_ROOT}/silver/_article_state")
-# Có cho job Silver xoá chunk cũ trong gold/chunks hay không. Mặc định là không: Delta trên S3/MinIO có thể
-# mất dữ liệu khi hai job Spark cùng ghi một bảng, nên chỉ aggregator được ghi vào các bảng Gold.
+# Cho job Silver xoá chunk cũ trong gold/chunks. Mặc định tắt: hai job cùng ghi một bảng Delta trên S3/MinIO có thể
+# mất dữ liệu, nên chỉ aggregator ghi Gold.
 SILVER_DELETES_GOLD = _env("SILVER_DELETES_GOLD", "false").lower() in ("1", "true", "yes")
 
 
 # Aggregate
-# Nếu bảng batch dùng tên cột khác, khai báo cách đổi tên qua biến môi trường này, dạng JSON:
-# {"tên cột trong bảng batch": "tên chuẩn"}. Tên cột của CommonPipeline thì aggregator tự đổi, không cần khai báo.
+# Đổi tên cột của bảng batch, dạng JSON {"tên trong bảng batch": "tên chuẩn"}. Cột của CommonPipeline đã tự đổi.
 BATCH_COLUMN_MAP: dict[str, str] = __import__("json").loads(_env("BATCH_COLUMN_MAP", "{}"))
 VACUUM_RETENTION_HOURS = _env_int("VACUUM_RETENTION_HOURS", 168)

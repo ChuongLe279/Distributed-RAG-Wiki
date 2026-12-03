@@ -1,9 +1,6 @@
-"""Bộ mã hoá passage của DPR, dùng cho nhánh streaming.
+"""Bộ mã hoá passage của DPR (facebook/dpr-ctx_encoder-single-nq-base) cho nhánh streaming.
 
-- Model: facebook/dpr-ctx_encoder-single-nq-base.
-- Đầu vào: tiêu đề và passage, được tokenizer ghép thành ``[CLS] title [SEP] passage [SEP]``.
-- Đầu ra: ``pooler_output``, tức vector 768 chiều của token [CLS].
-- Vector KHÔNG được chuẩn hoá độ dài, vì DPR so khớp bằng tích vô hướng (inner product).
+Đầu vào là cặp (tiêu đề, passage), đầu ra là vector 768 chiều không chuẩn hoá, vì DPR so khớp bằng tích vô hướng.
 """
 from collections.abc import Sequence
 
@@ -38,8 +35,7 @@ class DprPassageEncoder:
             raise ValueError("titles và passages phải cùng độ dài.")
         max_length = max_length or config.ENCODER_MAX_LEN
         batch_size = batch_size or config.ENCODER_BATCH
-        # Xếp các cặp theo độ dài để mỗi lô gồm các cặp dài gần bằng nhau, bớt token padding phải tính.
-        # Kết quả vẫn trả về đúng thứ tự đầu vào.
+        # Xếp theo độ dài để mỗi lô ít padding; kết quả vẫn đúng thứ tự đầu vào.
         order = sorted(range(len(passages)), key=lambda index: len(titles[index]) + len(passages[index]))
         vectors = np.zeros((len(passages), EMBEDDING_DIM), dtype=np.float32)
         with self._torch.inference_mode():
@@ -54,10 +50,7 @@ class DprPassageEncoder:
 
 
 def get_encoder() -> DprPassageEncoder:
-    """Trả về encoder dùng chung của tiến trình; model chỉ được nạp ở lần gọi đầu tiên.
-
-    Spark tái sử dụng tiến trình Python giữa các lô dữ liệu, nên model không bị nạp lại nhiều lần.
-    """
+    """Trả về encoder dùng chung của tiến trình. Spark dùng lại tiến trình Python, nên model chỉ nạp một lần."""
     global _ENCODER
     if _ENCODER is None:
         _ENCODER = DprPassageEncoder()

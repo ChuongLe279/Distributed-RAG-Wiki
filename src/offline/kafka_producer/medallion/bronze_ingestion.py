@@ -10,13 +10,10 @@ BRONZE_COLUMNS = [
 
 
 def write_bronze(batch_df: Any, txn_app_id: str | None = None, txn_version: int | None = None) -> None:
-    """Ghi một lô message vào bảng bronze/articles.
+    """Ghi nối một lô message (kèm topic, partition, offset của Kafka) vào bronze/articles.
 
-    ``batch_df`` gồm các trường của message và ba cột do Kafka cung cấp: topic, partition, offset.
-    Hàm thêm hai cột thời điểm nhận (ingest_time, ingest_date) rồi ghi nối vào cuối bảng.
-
-    Nếu truyền ``txn_app_id`` và ``txn_version`` (số thứ tự của micro-batch), Delta sẽ bỏ qua lần ghi lặp lại
-    của cùng một micro-batch. Nhờ đó job chạy lại sau sự cố không tạo dòng trùng.
+    Có ``txn_app_id`` và ``txn_version`` (số thứ tự micro-batch) thì Delta bỏ qua lần ghi lặp của cùng micro-batch,
+    nên chạy lại sau sự cố không sinh dòng trùng.
     """
     from pyspark.sql import functions as F
 
@@ -37,10 +34,7 @@ def write_bronze(batch_df: Any, txn_app_id: str | None = None, txn_version: int 
 
 
 def ensure_bronze_table(spark: Any) -> None:
-    """Tạo bảng Bronze nếu chưa có.
-
-    Phải tạo trước khi chạy worker: nếu hai worker cùng tạo bảng trong lần ghi đầu tiên thì Delta báo lỗi xung đột.
-    """
+    """Tạo bảng Bronze nếu chưa có. Phải gọi trước khi chạy worker, vì hai worker cùng tạo bảng sẽ bị xung đột."""
     from delta.tables import DeltaTable
 
     (DeltaTable.createIfNotExists(spark)
