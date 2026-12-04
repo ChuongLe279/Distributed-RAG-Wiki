@@ -132,6 +132,9 @@ services:
   # chạy trên máy host nối vào localhost:19530. Cả ba dùng chung collection trong src/embedding_config.py.
   milvus:
     image: milvusdb/milvus:v3.0.0
+    # Chưa đo với dữ liệu thật: khi test (vài chục vector) Milvus chỉ dùng khoảng 0,2 GiB. RAM tăng theo số chunk đã nạp,
+    # ước tính khoảng 8 KB mỗi chunk (vector 1024 chiều x 4 byte cùng đồ thị HNSW, content, BM25), cộng 0,2 GiB nền và
+    # phần tạm khi build index. Theo ước tính đó, 1792m đủ cho khoảng 130 nghìn chunk.
     mem_limit: 1792m
     command: ["milvus", "run", "standalone"]
     security_opt:
@@ -171,10 +174,10 @@ services:
 
   spark-worker:
     <<: *app-image
-    # Ước tính, chưa đo trong container: daemon worker ~0,4 GB; tối đa 3 executor (workers, silver, aggregator; heap
-    # 600m) ~0,8 GB mỗi cái; tiến trình Python của Silver nạp BGE-M3 ~2,5-3 GB (đo trên host: đỉnh 2,2 GB khi
-    # ENCODER_BATCH=8); các tiến trình Python khác ~0,3 GB. Tổng khoảng 5,6-6 GB.
-    mem_limit: 6144m
+    # Đo khi ba job workers, Silver và aggregator cùng chạy (BGE-M3, ENCODER_BATCH=8). Với 6144m, docker stats báo 93%
+    # và cgroup chạm giới hạn gần 300 nghìn lần, kernel phải thu hồi page cache liên tục. Khi nới giới hạn, đỉnh là
+    # 5,6 GiB theo docker stats (bộ nhớ ẩn danh 5,2 GiB); 7680m là số đo cộng 30% rồi làm tròn lên.
+    mem_limit: 7680m
     environment:
       <<: *app-env
       SPARK_DAEMON_MEMORY: 256m
@@ -187,7 +190,10 @@ services:
 
   app:
     <<: *app-image
-    mem_limit: 2048m
+    # Driver của cả ba job chạy ở đây. Đo khi ba job cùng chạy, aggregator chạy theo chu kỳ: đỉnh 3,7 GiB theo docker
+    # stats (bộ nhớ ẩn danh 3,6 GiB), còn tăng chậm sau mỗi lượt aggregator. Với giới hạn cũ 2048m, kernel đã kill JVM
+    # của một driver; 5120m là số đo cộng 30% rồi làm tròn lên.
+    mem_limit: 5120m
     environment:
       <<: *app-env
     working_dir: /opt/app/src/offline/kafka_producer
