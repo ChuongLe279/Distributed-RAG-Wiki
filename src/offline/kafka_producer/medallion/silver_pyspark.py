@@ -1,11 +1,11 @@
-"""Tầng Silver: đọc Bronze, làm sạch, chia chunk, embed DPR, ghi Milvus rồi xoá revision cũ.
+"""Tầng Silver: đọc Bronze, làm sạch, chia chunk, embed BGE-M3, ghi Milvus rồi xoá revision cũ.
 
 Mỗi micro-batch:
   1. mỗi bài lấy revision mới nhất trong lô, bỏ qua nếu đã xử lý revision bằng hoặc mới hơn;
   2. loại redirect, trang định hướng; làm sạch và chia chunk;
   3. ghi chunk vào silver/chunks;
-  4. embed và ghi vào Milvus;
-  5. xoá vector và chunk của revision cũ (revision_id < R);
+  4. embed và ghi vào collection Milvus dùng chung với nhánh batch và phần online;
+  5. xoá vector và chunk của revision cũ (revision_id < R), kể cả vector cũ do nhánh batch ghi;
   6. ghi bài vào silver/full_article;
   7. ghi vào silver/_article_state là đã xong revision R.
 
@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 import logging
 from typing import Any
 
+import embedding_config
 from common import config
 from common.deletes import delete_parquet, delete_vectors
 from common.milvus_store import ensure_collection, get_client
@@ -25,10 +26,10 @@ from common.spark import get_spark
 from common.wikitext import KIND_OK, classify_and_clean, split_chunks
 from medallion.bronze_ingestion import ensure_bronze_table
 
-log = logging.getLogger("silver_dpr")
+log = logging.getLogger("silver")
 
-QUERY_NAME = "silver_dpr"
-SOURCE = "stream"
+QUERY_NAME = "silver"
+SOURCE = embedding_config.SOURCE_STREAM
 MAX_FILES_PER_TRIGGER = 20
 
 
@@ -87,32 +88,36 @@ def _clean_udf(chunk_words: int) -> Any:
     return clean
 
 
-def make_embed_upsert(
-    milvus_uri: str, collection: str, max_length: int, batch_size: int,
-) -> Callable[[Iterator[Any]], Iterator[Any]]:
-    """Tạo hàm cho mapInPandas: embed DPR từng chunk rồi ghi thẳng vào Milvus từ executor."""
+def milvus_rows(frame: Any, contents: list[str], vectors: Any) -> list[dict[str, Any]]:
+    """Tạo các dòng ghi vào Milvus, mỗi chunk một dòng, đủ các trường trong embedding_config.MILVUS_FIELDS."""
+    from common.milvus_store import truncate_utf8
+
+    return [
+        {
+            "chunk_id": chunk_id, "article_id": int(article_id), "revision_id": int(revision_id),
+            "chunk_index": int(chunk_idx), "shard_id": int(shard_id), "source": source,
+            "content": truncate_utf8(content), "embedding": vector,
+        }
+        for chunk_id, article_id, revision_id, chunk_idx, shard_id, source, content, vector in zip(
+            frame["chunk_id"], frame["article_id"], frame["revision_id"], frame["chunk_idx"],
+            frame["shard_id"], frame["source"], contents, vectors,
+        )
+    ]
+
+
+def make_embed_upsert(milvus_uri: str, collection: str, batch_size: int) -> Callable[[Iterator[Any]], Iterator[Any]]:
+    """Tạo hàm cho mapInPandas: embed từng chunk bằng model chung rồi ghi thẳng vào Milvus từ executor."""
     def embed_upsert(batches: Iterator[Any]) -> Iterator[Any]:
         import pandas as pd
 
-        from common.dpr_encoder import get_encoder
-        from common.milvus_store import get_client, truncate_utf8, upsert_rows
+        from common.encoder import chunk_texts, encode
+        from common.milvus_store import get_client, upsert_rows
 
-        encoder = get_encoder()
         client = get_client(milvus_uri)
         for frame in batches:
             if not frame.empty:
-                vectors = encoder.encode(frame["title"].tolist(), frame["passage"].tolist(), max_length, batch_size)
-                rows = [
-                    {
-                        "chunk_id": chunk_id, "article_id": int(article_id), "revision_id": int(revision_id),
-                        "shard_id": int(shard_id), "source": source, "embedding": vector,
-                        "passage": truncate_utf8(passage),
-                    }
-                    for chunk_id, article_id, revision_id, shard_id, source, passage, vector in zip(
-                        frame["chunk_id"], frame["article_id"], frame["revision_id"], frame["shard_id"],
-                        frame["source"], frame["passage"], vectors,
-                    )
-                ]
+                contents = chunk_texts(frame["title"].tolist(), frame["passage"].tolist())
+                rows = milvus_rows(frame, contents, encode(contents, batch_size))
                 yield pd.DataFrame({"upserted": [upsert_rows(client, rows, collection)]})
 
     return embed_upsert
@@ -172,13 +177,11 @@ def process_batch(batch_df: Any, batch_id: int) -> dict[str, int]:
              .whenNotMatchedInsertAll().execute())
 
             # 4. Embed và ghi vào Milvus.
-            embed_upsert = make_embed_upsert(
-                config.MILVUS_URI, config.MILVUS_COLLECTION, config.ENCODER_MAX_LEN, config.ENCODER_BATCH,
-            )
+            embed_upsert = make_embed_upsert(config.MILVUS_URI, config.MILVUS_COLLECTION, config.ENCODER_BATCH)
             upserted = (chunks.mapInPandas(embed_upsert, "upserted long")
                         .agg(F.coalesce(F.sum("upserted"), F.lit(0))).collect()[0][0])
 
-            # 5. Xoá dữ liệu của revision cũ: vector trước, chunk sau.
+            # 5. Xoá dữ liệu của revision cũ: vector trước (của cả hai nhánh), chunk sau.
             delete_vectors(get_client(), pairs)
             chunk_tables = [config.SILVER_CHUNK_PATH] + ([config.GOLD_CHUNK_PATH] if config.SILVER_DELETES_GOLD else [])
             delete_parquet(spark, pairs, chunk_tables)
@@ -244,12 +247,12 @@ def run_silver(spark: Any, once: bool = False, trigger_seconds: int = 10) -> Non
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Silver: làm sạch, chunk, embed DPR, ghi Milvus, xoá bản cũ.")
+    parser = argparse.ArgumentParser(description="Silver: làm sạch, chunk, embed BGE-M3, ghi Milvus, xoá bản cũ.")
     parser.add_argument("--once", action="store_true", help="Xử lý hết Bronze đang có rồi thoát.")
     parser.add_argument("--trigger-seconds", type=int, default=10)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    spark = get_spark("silver-dpr")
+    spark = get_spark("silver")
     spark.sparkContext.setLogLevel("WARN")
     try:
         run_silver(spark, once=args.once, trigger_seconds=args.trigger_seconds)

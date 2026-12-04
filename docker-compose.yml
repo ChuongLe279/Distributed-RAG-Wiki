@@ -76,7 +76,8 @@ services:
     environment:
       KAFKA_BOOTSTRAP: kafka:9092
       WIKI_CONTACT: ${WIKI_CONTACT:-}
-      PYTHONPATH: /opt/app/src/offline/kafka_producer
+      # common/config.py đọc src/embedding_config.py (chỉ dùng thư viện chuẩn), nên cần cả /opt/app/src.
+      PYTHONPATH: /opt/app/src/offline/kafka_producer:/opt/app/src
     working_dir: /opt/app/src/offline/kafka_producer
     depends_on:
       kafka-init:

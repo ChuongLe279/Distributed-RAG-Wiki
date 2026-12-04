@@ -71,7 +71,7 @@ spark = configure_spark_with_delta_pip(builder).getOrCreate()
 try:
     pipeline = PrefillPipeline.from_xml(
         xml_path=sys.argv[1],
-        model_name="BAAI/bge-m3",
+        # Model và collection mặc định lấy từ src/embedding_config.py, dùng chung với streaming và online.
         embedding_batch_size=embedding_batch_size,
         vector_store=os.environ.get("MILVUS_URI", "http://localhost:19530"),
         delta_lake_path="data/processed/delta",

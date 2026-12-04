@@ -1,8 +1,8 @@
-"""Các hàm làm việc với collection Milvus wiki_passages."""
+"""Các hàm làm việc với collection Milvus dùng chung của batch, streaming và online (xem src/embedding_config.py)."""
 from typing import Any
 
+import embedding_config
 from common import config
-from common.schemas import MILVUS_PASSAGE_MAX_BYTES, build_milvus_index_params, build_milvus_schema
 
 UPSERT_BATCH = 200
 
@@ -21,18 +21,11 @@ def get_client(uri: str | None = None) -> Any:
 
 
 def ensure_collection(client: Any, name: str | None = None) -> str:
-    """Tạo collection và các index nếu chưa có, rồi nạp collection vào bộ nhớ để sẵn sàng tìm kiếm."""
-    name = name or config.MILVUS_COLLECTION
-    if not client.has_collection(name):
-        client.create_collection(
-            collection_name=name, schema=build_milvus_schema(),
-            index_params=build_milvus_index_params(client), consistency_level="Bounded",
-        )
-    client.load_collection(name)
-    return name
+    """Tạo collection theo schema chung nếu chưa có (đã có thì kiểm tra schema), rồi nạp vào bộ nhớ."""
+    return embedding_config.ensure_collection(client, name or config.MILVUS_COLLECTION)
 
 
-def truncate_utf8(text: str, max_bytes: int = MILVUS_PASSAGE_MAX_BYTES) -> str:
+def truncate_utf8(text: str, max_bytes: int = embedding_config.CONTENT_MAX_BYTES) -> str:
     """Cắt bớt chuỗi nếu nó dài hơn số byte mà trường VARCHAR của Milvus cho phép (không cắt giữa một ký tự)."""
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
