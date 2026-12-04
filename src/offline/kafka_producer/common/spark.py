@@ -6,8 +6,9 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-# Số lần chạy builder khi job khác đang tạo cùng bảng; lần thử thứ k+1 chờ k * CREATE_RETRY_SECONDS giây.
-CREATE_ATTEMPTS = 5
+# Số lần chạy builder khi job khác đang tạo cùng bảng; lần thử thứ k+1 chờ k * CREATE_RETRY_SECONDS giây, tổng cộng tối
+# đa 28 giây. Khi ba job khởi động cùng lúc, có lần job kia mất khoảng 6 giây mới tạo xong một bảng Silver.
+CREATE_ATTEMPTS = 8
 CREATE_RETRY_SECONDS = 1.0
 # Mã lỗi Delta khi job kia đã bắt đầu tạo bảng nhưng chưa ghi xong commit đầu tiên. Trên S3, thư mục _delta_log đã có
 # mà chưa có commit: thư mục bảng "không rỗng mà chưa phải bảng Delta". Trên ổ local, commit được ghi ra file tạm rồi
@@ -56,10 +57,9 @@ def create_table_if_missing(spark: Any, builder: Any, path: str, attempts: int =
             builder.execute()
             return
         except (*concurrent, AnalysisException) as error:
-            being_created = isinstance(error, concurrent) or error.getCondition() in TABLE_BEING_CREATED
-            if not being_created or attempt == attempts:
+            reason = type(error).__name__ if isinstance(error, concurrent) else error.getCondition()
+            if not (isinstance(error, concurrent) or reason in TABLE_BEING_CREATED) or attempt == attempts:
                 raise
             wait = retry_seconds * attempt
-            log.info("Job khác đang tạo bảng %s (%s); chạy lại createIfNotExists sau %g giây.",
-                     path, type(error).__name__, wait)
+            log.info("Job khác đang tạo bảng %s (%s); chạy lại createIfNotExists sau %g giây.", path, reason, wait)
             time.sleep(wait)
