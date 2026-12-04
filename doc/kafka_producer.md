@@ -65,6 +65,7 @@ File chạy nằm ở root của repo:
 | `docker/producer.Dockerfile` | Image nhỏ cho producer, chỉ cài `confluent-kafka`, `requests`, `pytest`. |
 | `docker/spark-defaults.conf` | Cấu hình Spark: Delta, Kafka, MinIO (S3A). |
 | `milvus.yaml` | Cấu hình Milvus. |
+| `src/scripts/autotune.py` | Chia CPU và RAM của Docker cho stack, ghi kết quả vào `.env`. |
 
 ## Định dạng message
 
@@ -90,19 +91,27 @@ Producer bỏ qua và ghi log các message lớn hơn 8 MB (`KAFKA_MAX_MESSAGE_B
 
 Mọi lệnh dưới đây chạy ở root của repo.
 
-1. Khởi động stack. Lần đầu phải build image (tải torch, Spark...), mất vài phút:
+1. Chia CPU và RAM của Docker cho stack. Script đọc `docker info`, tính số core cho từng job Spark, số luồng embed và `mem_limit` của từng container, rồi ghi vào `.env` ở root của repo. Compose tự đọc file này:
+
+   ```bash
+   python src/scripts/autotune.py
+   ```
+
+   Đổi CPU hoặc RAM cấp cho Docker thì chạy lại lệnh này. Chi tiết xem mục [Chia CPU và RAM theo máy](#chia-cpu-và-ram-theo-máy).
+
+2. Khởi động stack. Lần đầu phải build image (tải torch, Spark...), mất vài phút:
 
    ```bash
    docker compose up -d --build
    ```
 
-2. Kiểm tra: `kafka` và `milvus` phải `healthy`, `kafka-init` và `minio-init` phải `Exited (0)`:
+3. Kiểm tra: `kafka` và `milvus` phải `healthy`, `kafka-init` và `minio-init` phải `Exited (0)`:
 
    ```bash
    docker compose ps -a
    ```
 
-3. Tải trước model BGE-M3 (khoảng 2,3 GB) vào volume `hf-cache`, volume mà `app` và `spark-worker` dùng chung. Nếu bỏ qua bước này, micro-batch Silver đầu tiên phải tự tải model nên chạy rất lâu:
+4. Tải trước model BGE-M3 (khoảng 2,3 GB) vào volume `hf-cache`, volume mà `app` và `spark-worker` dùng chung. Nếu bỏ qua bước này, micro-batch Silver đầu tiên phải tự tải model nên chạy rất lâu:
 
    ```bash
    docker compose exec app python -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-m3', ignore_patterns=['onnx/*', 'imgs/*'])"
@@ -201,14 +210,83 @@ Các biến môi trường hay dùng (giá trị mặc định nằm trong `comm
 | `SHARD_RANGE_SIZE` | `10000000` | Số `article_id` liên tiếp trong một shard |
 | `CHUNK_WORDS` | `200` | Số từ mỗi chunk. Đổi giá trị này thì chunk streaming sẽ dài khác chunk batch |
 | `ENCODER_BATCH` | `8` | Số chunk embed mỗi lượt. Lô lớn tốn RAM hơn mà trên CPU không nhanh hơn |
+| `SILVER_CORES`, `WORKERS_CORES`, `AGGREGATOR_CORES` | `2`, `1`, `1` | Số core Spark của job Silver, workers và aggregator; `autotune.py` ghi vào `.env` |
+| `EMBED_THREADS` | `1` (compose: `2`) | Số luồng embed khi encoder chạy ngoài task Spark. Trong task Spark, số luồng bằng số CPU Spark cấp cho task |
 | `BATCH_ARTICLE_PATH`, `BATCH_CHUNK_PATH` | trống | Bảng Delta của nhánh batch mà aggregator gộp vào Gold |
 | `BATCH_COLUMN_MAP` | `{}` | Đổi tên cột của bảng batch, dạng JSON |
 | `VACUUM_RETENTION_HOURS` | `168` | Thời gian giữ file cũ khi VACUUM Gold |
 | `WIKI_CONTACT`, `WIKI_API_RATE` | trống, `1.0` | Dùng cho chế độ `--live` |
 
+## Chia CPU và RAM theo máy
+
+`src/scripts/autotune.py` đọc số CPU và RAM của Docker bằng `docker info` (`NCPU`, `MemTotal`). Trên Windows, đó là CPU và RAM của VM WSL 2 chứ không phải của cả máy. Script tính cấu hình cho ba job chạy song song, in giá trị đã chọn kèm lý do, rồi ghi vào `.env` ở root của repo. Script chỉ dùng thư viện chuẩn của Python, nên chạy được trên Windows, macOS và Linux mà không cần cài thêm gì:
+
+```bash
+python src/scripts/autotune.py
+```
+
+Các tuỳ chọn:
+- `--dry-run`: chỉ in kết quả, không ghi `.env`.
+- `--cpus N --mem-gib X`: không đọc `docker info`, tính cho máy có N CPU và X GiB RAM, ví dụ `python src/scripts/autotune.py --cpus 8 --mem-gib 7.7 --dry-run`.
+- `--env-file PATH`: ghi vào file khác thay cho `.env`.
+
+Script chỉ sửa các khoá của mình, nằm giữa hai dòng `# >>> autotune` và `# <<< autotune`. Khoá khác trong `.env` (ví dụ `WIKI_CONTACT`) được giữ nguyên. Nếu không có `.env`, compose dùng giá trị mặc định ghi sau `:-` trong `docker-compose.yml`, tức cấu hình cũ cho máy 4 core. Biến môi trường đặt sẵn trong shell được compose ưu tiên hơn `.env`. Sau khi chạy script, `docker compose up -d` sẽ tạo lại các container có cấu hình thay đổi.
+
+Cách tính:
+
+| Khoá | Cách tính | VM 8 CPU, 23,5 GiB | VM 8 CPU, 11,7 GiB | VM 4 CPU, 7,7 GiB |
+|---|---|---|---|---|
+| `SILVER_CORES`, `EMBED_THREADS` | Số CPU, trừ 1 core cho workers, 1 core cho aggregator, và cứ 8 CPU thì trừ thêm 1 cho Kafka, Milvus và các driver | 5 | 5 | 2 |
+| `WORKERS_CORES`, `AGGREGATOR_CORES` | 1 | 1 | 1 | 1 |
+| `SPARK_WORKER_CORES` | Tổng của ba job, cộng 1 core dư cho job chạy tay như `--export-shard` | 8 | 8 | 5 |
+| `SPARK_WORKER_MEMORY` | 600m JVM cho mỗi executor (ba job và job chạy tay) | 2500m | 2500m | 2500m |
+| `ENCODER_BATCH` | 8 | 8 | 8 | 8 |
+| `APP_MEM_LIMIT`, `SPARK_WORKER_MEM_LIMIT` | Đỉnh đo được nhân 1,3 | 5120m, 7680m | 5120m, 7680m | 5120m, 7680m |
+| `MILVUS_MEM_LIMIT` | Phần RAM còn lại khi các container khác ở đỉnh, trong khoảng 1792m đến 8192m | 8192m | 1792m | 1792m |
+| `mem_limit` các container khác | Giữ như cũ | | | |
+
+Cột đầu tiên là máy 32 GB đang dùng. Hai cột sau ứng với máy 16 GB: đã đặt `memory=12GB` trong `.wslconfig`, và để WSL mặc định (Docker chỉ được nửa RAM). Với cột cuối, script in cảnh báo thiếu RAM (xem bên dưới).
+
+Silver chạy thành một executor `SILVER_CORES` core, với `spark.task.cpus` cũng bằng `SILVER_CORES`. Mỗi lúc executor chỉ chạy một task, nên chỉ nạp một bản bge-m3 (khoảng 2,2 GB). `common/encoder.py` lấy số luồng torch từ số CPU mà Spark cấp cho task (`TaskContext.cpus()`). Khi chạy ngoài Spark, encoder dùng `EMBED_THREADS`, không đặt thì dùng 1 luồng. Workers và aggregator mỗi job một core như trước.
+
+Nếu RAM của Docker không đủ cho ba job, script in cảnh báo. Mức RAM cần là tổng bộ nhớ không thu hồi được (bộ nhớ ẩn danh) của từng container lúc cao nhất, khoảng 10,3 GiB, cộng 1 GiB cho chính VM. Trên Windows, cảnh báo hướng dẫn mở `%UserProfile%\.wslconfig` và đặt:
+
+```ini
+[wsl2]
+memory=12GB
+swap=8GB
+```
+
+rồi chạy `wsl --shutdown`, mở lại Docker Desktop và chạy lại script. Script không tự sửa `.wslconfig` hay cài đặt của Docker. Với `memory=12GB`, VM có khoảng 11,7 GiB, vừa đủ: page cache sẽ bị thu hồi thường xuyên, còn swap đỡ cho trường hợp một container vượt đỉnh đã đo. Trên máy 16 GB, Windows còn khoảng 4 GB.
+
+### Kết quả đo
+
+Đo trên VM 8 CPU, 23,5 GiB (máy 32 GB). Workers, Silver và aggregator (lặp mỗi 30 giây) chạy song song. Dữ liệu là 60 bài tự sinh, tổng cộng 334 chunk, trung bình khoảng 258 token mỗi chunk. Tốc độ là số chunk chia cho thời gian của stage embed và ghi Milvus, lấy từ Spark UI của driver Silver. Đỉnh RAM lấy theo `docker stats`, số trong ngoặc là bộ nhớ ẩn danh.
+
+| | Trước (Silver 1 core, 2 luồng) | Sau (Silver 5 core) | Silver 6 core |
+|---|---|---|---|
+| Stage embed | 278,8 s | 158,8 s | 153,6 s |
+| Tốc độ | 1,20 chunk/s | 2,10 chunk/s | 2,17 chunk/s |
+| CPU của `spark-worker` khi embed (trung vị) | 287% | 562% | |
+| Đỉnh `spark-worker` | 5,19 GiB | 4,70 GiB (4,31) | 4,56 GiB (4,19) |
+| Đỉnh `app` | 4,64 GiB | 3,83 GiB (3,75) | 3,85 GiB (3,78) |
+| Đỉnh cả stack | 10,7 GiB | 9,5 GiB | 9,4 GiB |
+
+Mỗi cấu hình chỉ đo một lần. 6 core nhanh hơn 5 core khoảng 3%, ngang mức chênh giữa hai lần đo riêng bge-m3 ở 6 luồng (2,65 và 2,72 chunk/s), nên script chừa 1 CPU cho Kafka, Milvus và các driver. Đỉnh RAM sau khi đổi thấp hơn, nhưng lần đo trước kéo dài hơn (aggregator chạy 7 lượt, so với 4 lượt), nên chưa thể kết luận thay đổi này làm giảm RAM.
+
+Đo riêng bge-m3 trong container, khi không có job nào khác chạy (96 chunk):
+
+| Luồng | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| chunk/s, lô 8 | 1,24 | 1,84 | 2,37 | 2,65 | 2,65-2,72 | 2,28 | 2,26 |
+
+Với 6 luồng, lô 16 đạt 2,32 chunk/s và lô 32 đạt 2,34 chunk/s, đều chậm hơn lô 8, lại tốn thêm 200-460 MiB. Lô 4 đạt 2,88 chunk/s, nhanh hơn lô 8 khoảng 6%, nhưng mới đo một lần nên chưa đủ để đổi mặc định. Vì vậy `ENCODER_BATCH` vẫn để 8. Mỗi luồng thêm làm tiến trình embed tốn thêm khoảng 12 MiB.
+
 ## Bộ nhớ
 
 Bảng dưới ghi mức dùng cao nhất theo `docker stats`, đo trong ba kịch bản: test tích hợp, replay, và ba job ở mục "Chạy các job" cùng hoạt động, với aggregator chạy theo chu kỳ (BGE-M3, `ENCODER_BATCH=8`, dữ liệu mẫu nhỏ). `app` và `spark-worker` đạt đỉnh ở kịch bản cuối. Số trong ngoặc là bộ nhớ ẩn danh (anon) đọc từ cgroup; phần còn lại chủ yếu là page cache, kernel tự thu hồi được khi cần.
+
+Cột `mem_limit` ghi giá trị mặc định khi không có `.env`. `autotune.py` tính lại giới hạn của `app`, `spark-worker` và `milvus` theo RAM của Docker.
 
 | Container | `mem_limit` | Đỉnh đo được |
 |---|---|---|
@@ -223,7 +301,7 @@ Bảng dưới ghi mức dùng cao nhất theo `docker stats`, đo trong ba kị
 
 - Driver của cả ba job đều chạy trong `app`. Với giới hạn cũ 2048m, kernel đã kill JVM của một driver vì hết bộ nhớ. Khi aggregator chạy theo chu kỳ, bộ nhớ của `app` còn tăng chậm sau mỗi lượt.
 - Với giới hạn cũ 6144m, `spark-worker` không bị kill, nhưng docker stats báo 93% và cgroup chạm giới hạn gần 300 nghìn lần, tức kernel phải thu hồi bộ nhớ liên tục. Số trong bảng được đo sau khi đã nới giới hạn.
-- Lúc cao nhất, cả stack dùng khoảng 10,3 GiB (bộ nhớ ẩn danh 9,6 GiB); tổng các `mem_limit` là 17,1 GiB. Khi chạy trên WSL 2, Docker Desktop mặc định chỉ được dùng một nửa RAM của máy, nên máy 16 GB (khoảng 8 GB cho Docker) không đủ để ba job chạy cùng lúc. Muốn chạy trên máy đó thì phải tăng `memory` trong `.wslconfig` lên khoảng 13 GB, khi đó Windows chỉ còn khoảng 3 GB.
+- Lúc cao nhất, cả stack dùng khoảng 10,3 GiB (bộ nhớ ẩn danh 9,6 GiB); tổng các `mem_limit` là 17,1 GiB. Khi chạy trên WSL 2, Docker Desktop mặc định chỉ được dùng một nửa RAM của máy, nên máy 16 GB (khoảng 8 GB cho Docker) không đủ để ba job chạy cùng lúc. `autotune.py` sẽ cảnh báo và hướng dẫn đặt `memory=12GB`, `swap=8GB` trong `.wslconfig` (xem mục [Chia CPU và RAM theo máy](#chia-cpu-và-ram-theo-máy)).
 - RAM của Milvus tăng theo số chunk đã nạp. Ước tính mỗi chunk tốn khoảng 8 KB (vector 1024 chiều x 4 byte cùng đồ thị HNSW, trường `content`, vector BM25). Tính thêm khoảng 0,2 GiB nền và bộ nhớ tạm khi build index thì 1792m đủ cho khoảng 130 nghìn chunk. Nạp nhiều hơn thì phải tăng `mem_limit` của `milvus`.
 - `producer` mới được đo ở chế độ replay; chế độ live chưa đo nên giới hạn vẫn để 512m.
 
