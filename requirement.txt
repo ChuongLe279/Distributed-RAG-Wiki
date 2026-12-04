@@ -33,3 +33,10 @@ torch==2.15.0
 diskannpy==0.7.0
 # Matches the Milvus 3.0.0 server in docker-compose.yml.
 pymilvus==3.0.4
+
+# Online hybrid retrieval and answer generation
+deltalake
+scikit-learn
+langchain-core
+langchain-huggingface
+google-genai

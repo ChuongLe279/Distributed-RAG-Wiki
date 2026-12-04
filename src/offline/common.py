@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pyspark import StorageLevel
-from pyspark.sql import DataFrame
-from sentence_transformers import SentenceTransformer
+from pyspark.sql import DataFrame, Observation
+from pyspark.sql.functions import count
 import offline.tasks as tasks
 
 
@@ -15,10 +15,11 @@ class CommonPipeline:
     4. Delta lake và vector store sẽ được phân tán vào 2 máy thông qua các node docker.
     """    
     article: DataFrame
-    model: SentenceTransformer
-    collection_name: str = "wiki_chunks"
+    model_name: str
+    collection_name: str = "wiki_chunks_v2"
     vector_store: str = ""
     delta_lake_path: str = ""
+    embedding_batch_size: int = 32
 
     def clean_article(self) -> DataFrame:
         """Làm sạch article.
@@ -38,8 +39,8 @@ class CommonPipeline:
         """Embed chunk."""
         return tasks.embed_chunks(
             chunk,
-            model=self.model,
-            batch_size=32,
+            model_name=self.model_name,
+            batch_size=self.embedding_batch_size,
         )
 
     def index_chunk(self, chunk: DataFrame) -> int:
@@ -55,31 +56,36 @@ class CommonPipeline:
         """Tạo bảng delta table cho cả article và chunk."""
         # Ghép chuỗi thay vì dùng Path: Path biến "s3a://lakehouse" thành "s3a:/lakehouse", Spark không ghi được.
         base_path = self.delta_lake_path.rstrip("/")
-        tasks.create_delta_lake_table(article, f"{base_path}/articles")
-        print(f"Đã tạo bảng delta lake cho article")
-        tasks.create_delta_lake_table(chunk, f"{base_path}/chunks")
-        print(f"Đã tạo bảng delta lake cho chunk")
+        for table_name, frame in (("articles", article), ("chunks", chunk)):
+            metrics = Observation()
+            rows_to_write = frame.observe(metrics, count("*").alias("rows"))
+            tasks.create_delta_lake_table(rows_to_write, f"{base_path}/{table_name}")
+            print(f"Table {table_name}: {metrics.get['rows']:,} rows, {len(frame.columns)} columns", flush=True)
 
     def run(self):
         persisted_frames = []
         try:
             # Reuse cleaned articles for validation, embedding and the articles table.
+            print(f"Clean article")
             clean_article = self.clean_article().persist(StorageLevel.MEMORY_AND_DISK)
             persisted_frames.append(clean_article)
-
+            print(f"Split article into chunk and create chunk dataframe")
             chunk_df = self.split_article_into_chunks(clean_article).persist(
                 StorageLevel.MEMORY_AND_DISK
             )
             persisted_frames.append(chunk_df)
+            print(f"Validate chunk dataframe")
             self.validate_chunk(chunk_df)
-
+            print(f"Embed chunk to create vector embedding.")
             # Keep embeddings for both Milvus actions and the chunks table write.
             embedded_chunk_df = self.embed_chunk(chunk_df).persist(
-                StorageLevel.MEMORY_AND_DISK
+                StorageLevel.DISK_ONLY
             )
             persisted_frames.append(embedded_chunk_df)
+            print(f"Place chunk's vector embedding into vector store.")
             total_index = self.index_chunk(embedded_chunk_df)
             print(f"Total index = {total_index}")
+            print(f"Create delta lake table for article and chunk.")
             self.create_delta_lake_table(clean_article, embedded_chunk_df)
         finally:
             for dataframe in reversed(persisted_frames):
