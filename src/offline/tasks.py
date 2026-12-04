@@ -263,5 +263,8 @@ def validate_chunk(chunk: DataFrame):
         raise ValueError("Duplicate (article_id, revision_id, chunk_index) key.")
 
 def create_delta_lake_table(dataframe: DataFrame, save_path: str) -> None:
-    Path(save_path).mkdir(parents=True, exist_ok=True)
+    # Chỉ tự tạo thư mục khi ghi ra đường dẫn local. Với URI như s3a://lakehouse/batch/articles, Path làm hỏng URI
+    # (thành "s3a:/lakehouse/...") và tạo thư mục rác "s3a:" ở thư mục hiện tại; Spark tự tạo đường dẫn khi ghi.
+    if "://" not in save_path:
+        Path(save_path).mkdir(parents=True, exist_ok=True)
     dataframe.write.format("delta").mode("overwrite").save(save_path)
