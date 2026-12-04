@@ -215,33 +215,28 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
 
     def insert_partition(iterator: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
         inserted_in_partition = 0
-        # hởi tạo kết nối Milvus 1 lần duy nhất cho mỗi partition
+        pending = []
         client = MilvusClient(uri=vector_store)
 
-        for pdf in iterator:
-            if pdf.empty:
-                continue
+        def flush_pending() -> int:
+            result = client.upsert(collection_name=collection_name, data=pending)
+            pending.clear()
+            return result["upsert_count"]
 
-            # Chuyển pandas DataFrame thành list of dicts: [{"article_id": ..., "embedding": ...}, ...]
-            # Lưu ý: Tên các cột trong DataFrame phải khớp với schema của Collection trong Milvus
-            records = pdf.to_dict(orient="records")
+        try:
+            for pdf in iterator:
+                for record in pdf.to_dict(orient="records"):
+                    pending.append(record)
+                    if len(pending) == batch_size:
+                        inserted_in_partition += flush_pending()
 
-            # Chia nhỏ tiếp (sub-batch) để tránh vượt quá giới hạn gRPC message size (thường là 64MB) của Milvus
-            inserted_in_pdf = 0
-            for i in range(0, len(records), batch_size):
-                sub_batch = records[i : i + batch_size]
-                res = client.upsert(
-                    collection_name=collection_name,
-                    data=sub_batch,
-                )
-                inserted_in_pdf += res["upsert_count"]
+            if pending:
+                inserted_in_partition += flush_pending()
+        finally:
+            client.close()
 
-            inserted_in_partition += inserted_in_pdf
-            print(f"Vectors written to Milvus from this partition: {inserted_in_partition}", flush=True)
-            # 4. Yield số lượng đã insert của batch này để giải phóng RAM và tiếp tục batch kế
-            yield pd.DataFrame({"inserted_count": [inserted_in_pdf]})
-
-        client.close()
+        print(f"Vectors written to Milvus from this partition: {inserted_in_partition}", flush=True)
+        yield pd.DataFrame({"inserted_count": [inserted_in_partition]})
 
     keyed_chunks = chunk.withColumn("chunk_id", concat_ws(":", "article_id", "revision_id", "chunk_index"))
     result_df = keyed_chunks.mapInPandas(insert_partition, schema=status_schema)
