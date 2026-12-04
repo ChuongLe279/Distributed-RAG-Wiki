@@ -52,6 +52,15 @@ CHUNK_WORDS = _env_int("CHUNK_WORDS", embedding_config.CHUNK_WORDS)
 # Số chunk embed mỗi lượt. Lô càng lớn thì tiến trình embed càng tốn RAM.
 ENCODER_BATCH = _env_int("ENCODER_BATCH", 8)
 
+# Số core Spark của từng job; src/scripts/autotune.py ghi các giá trị này vào .env theo số CPU của Docker. Silver chạy
+# thành một executor với spark.task.cpus = SILVER_CORES: mỗi lúc chỉ một task, nên executor chỉ nạp một bản bge-m3 và
+# torch embed bằng đủ SILVER_CORES luồng.
+SILVER_CORES = _env_int("SILVER_CORES", 2)
+WORKERS_CORES = _env_int("WORKERS_CORES", 1)
+AGGREGATOR_CORES = _env_int("AGGREGATOR_CORES", 1)
+# Số luồng embed khi encode() chạy ngoài task Spark. Trong task Spark, số luồng là số CPU Spark cấp cho task.
+EMBED_THREADS = _env_int("EMBED_THREADS", 1)
+
 # Producer ở chế độ --live (nghe trực tiếp từ Wikipedia)
 WIKI_EVENTSTREAMS_URL = _env(
     "WIKI_EVENTSTREAMS_URL",

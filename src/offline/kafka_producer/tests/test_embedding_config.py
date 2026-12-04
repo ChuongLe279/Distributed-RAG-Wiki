@@ -191,12 +191,13 @@ def test_streaming_encoder_embeds_like_the_batch_branch(monkeypatch):
     monkeypatch.setattr(embedding_config, "embed_texts",
                         lambda texts, batch_size: calls.append((texts, batch_size)) or "vectors")
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(set_num_threads=threads.append))
-    monkeypatch.setattr(encoder, "_threads_limited", False)
+    monkeypatch.setattr(encoder, "_threads", 0)
+    monkeypatch.setattr(encoder, "embed_threads", lambda: 3)
     contents = encoder.chunk_texts(["Apache Kafka", ""], ["a b", "c"])
     assert contents == ["Apache Kafka\n\na b", "c"]
     assert encoder.encode(contents) == "vectors" and encoder.encode(contents, 2) == "vectors"
     assert calls == [(contents, config.ENCODER_BATCH), (contents, 2)]
-    assert threads == [encoder.TORCH_THREADS]
+    assert threads == [3]  # chỉ đặt lại khi số luồng đổi
     with pytest.raises(ValueError):
         encoder.chunk_texts(["a"], [])
 

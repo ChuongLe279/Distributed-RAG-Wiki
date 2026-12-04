@@ -7,10 +7,10 @@ from common import config
 
 @pytest.fixture(scope="session")
 def spark():
-    """SparkSession dùng chung cho các test tích hợp."""
+    """SparkSession dùng chung cho các test tích hợp; chia core như job Silver để Silver embed đủ luồng."""
     from common.spark import get_spark
 
-    session = get_spark("pytest")
+    session = get_spark("pytest", cores=config.SILVER_CORES, task_cpus=config.SILVER_CORES)
     session.sparkContext.setLogLevel("ERROR")
     yield session
     session.stop()

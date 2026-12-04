@@ -16,9 +16,17 @@ CREATE_RETRY_SECONDS = 1.0
 TABLE_BEING_CREATED = frozenset({"DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION", "DELTA_TABLE_NOT_FOUND"})
 
 
-def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driver_memory: str = "512m") -> Any:
-    """Tạo SparkSession; mỗi job chỉ lấy một phần CPU và RAM của worker để nhiều job chạy cùng lúc."""
+def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driver_memory: str = "512m",
+              task_cpus: int = 1) -> Any:
+    """Tạo SparkSession; mỗi job chỉ lấy một phần CPU và RAM của worker để nhiều job chạy cùng lúc.
+
+    Job nhận ``cores`` core trong một executor. ``task_cpus`` là số CPU mỗi task giữ (spark.task.cpus): bằng ``cores``
+    thì mỗi lúc executor chỉ chạy một task, task đó dùng được cả ``cores`` CPU.
+    """
     from pyspark.sql import SparkSession
+
+    if not 1 <= task_cpus <= cores:
+        raise ValueError(f"task_cpus phải từ 1 đến cores ({cores}), nhận được {task_cpus}.")
 
     return (
         SparkSession.builder
@@ -26,6 +34,7 @@ def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driv
         .appName(app_name)
         .config("spark.cores.max", str(cores))
         .config("spark.executor.cores", str(cores))
+        .config("spark.task.cpus", str(task_cpus))
         .config("spark.executor.memory", executor_memory)
         .config("spark.driver.memory", driver_memory)
         .config("spark.sql.session.timeZone", "UTC")
