@@ -2,6 +2,7 @@ import importlib
 
 import pytest
 
+import embedding_config
 from common import config
 from common.schemas import make_chunk_id
 
@@ -28,8 +29,17 @@ def test_defaults(reload_config, monkeypatch):
     assert cfg.SILVER_CHUNK_PATH == "s3a://lakehouse/silver/chunks"
     assert cfg.GOLD_ARTICLE_PATH == "s3a://lakehouse/gold/full_article"
     assert cfg.GOLD_CHUNK_PATH == "s3a://lakehouse/gold/chunks"
-    assert (cfg.MILVUS_URI, cfg.MILVUS_COLLECTION) == ("http://milvus:19530", "wiki_passages")
-    assert (cfg.SHARD_RANGE_SIZE, cfg.CHUNK_WORDS, cfg.ENCODER_MAX_LEN, cfg.ENCODER_BATCH) == (10_000_000, 100, 256, 32)
+    assert (cfg.MILVUS_URI, cfg.MILVUS_COLLECTION) == ("http://milvus:19530", "wiki_chunks_v2")
+    assert (cfg.SHARD_RANGE_SIZE, cfg.CHUNK_WORDS, cfg.ENCODER_BATCH) == (10_000_000, 200, 8)
+
+
+def test_streaming_uses_the_shared_model_collection_and_chunking():
+    """Collection, cách chia chunk và shard của streaming lấy từ cùng module với batch và online."""
+    assert config.MILVUS_COLLECTION == embedding_config.MILVUS_COLLECTION
+    assert config.CHUNK_WORDS == embedding_config.CHUNK_WORDS
+    assert config.SHARD_RANGE_SIZE == embedding_config.SHARD_RANGE_SIZE
+    assert config.shard_id is embedding_config.shard_id
+    assert (embedding_config.EMBEDDING_MODEL, embedding_config.EMBEDDING_DIM) == ("BAAI/bge-m3", 1024)
 
 
 def test_env_override_and_derived_paths(reload_config):

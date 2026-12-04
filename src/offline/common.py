@@ -3,6 +3,7 @@ from pyspark import StorageLevel
 from pyspark.sql import DataFrame, Observation
 from pyspark.sql.functions import count
 import offline.tasks as tasks
+from embedding_config import CHUNK_WORDS, EMBEDDING_MODEL, MILVUS_COLLECTION
 
 
 @dataclass
@@ -15,8 +16,9 @@ class CommonPipeline:
     4. Delta lake và vector store sẽ được phân tán vào 2 máy thông qua các node docker.
     """    
     article: DataFrame
-    model_name: str
-    collection_name: str = "wiki_chunks_v2"
+    # Model và collection dùng chung với nhánh streaming và phần online (src/embedding_config.py).
+    model_name: str = EMBEDDING_MODEL
+    collection_name: str = MILVUS_COLLECTION
     vector_store: str = ""
     delta_lake_path: str = ""
     embedding_batch_size: int = 32
@@ -28,8 +30,8 @@ class CommonPipeline:
         return self.article
 
     def split_article_into_chunks(self, article: DataFrame) -> DataFrame:
-        """Chia article thành chunk 200 chữ."""
-        return tasks.create_chunk_dataframe(article, chunk_size=200)
+        """Chia article thành chunk CHUNK_WORDS (200) chữ, cùng độ dài với chunk của nhánh streaming."""
+        return tasks.create_chunk_dataframe(article, chunk_size=CHUNK_WORDS)
     
     def validate_chunk(self, chunk: DataFrame):
         """Kiểm tra định dạng của chunk trước khi embed."""

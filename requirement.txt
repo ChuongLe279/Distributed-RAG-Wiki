@@ -27,7 +27,7 @@ pytest==8.3.3
 # diskannpy 0.7.0 requires exactly NumPy 1.25.0.
 numpy==1.25.0
 sentence-transformers==6.2.0
-# DPR passage encoder of the streaming branch (src/offline/kafka_producer/common/dpr_encoder.py).
+# Runs BGE-M3 under sentence-transformers for batch, streaming and online (src/embedding_config.py).
 transformers==5.25.0
 torch==2.15.0
 diskannpy==0.7.0

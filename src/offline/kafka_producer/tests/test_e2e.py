@@ -5,12 +5,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import embedding_config
 from aggregate import storage_aggregator as agg
 from common import config
 from common.milvus_store import count_entities, get_client
 from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS, make_chunk_id
 from common.wikitext import clean_wikitext, split_chunks
-from medallion import silver_pyspark_dpr as silver
+from medallion import silver_pyspark as silver
 from producer import wiki_kafka_producer as wp
 from workers import article_workers as aw
 
@@ -22,7 +23,7 @@ FINAL_REVISION = 5017
 BATCH_ONLY = (3001, 4001, "Batch Only Article", 150)        # chỉ có ở batch
 BATCH_OLDER = (1003, 4000, "Brennick Valley Railway", 120)  # stream có revision 5003 mới hơn
 BATCH_NEWER = (1004, 6000, "Calloway Observatory", 230)     # batch mới hơn stream (5004)
-BATCH_CHUNK_WORDS = 200                                     # CommonPipeline chia chunk 200 từ
+BATCH_CHUNK_WORDS = embedding_config.CHUNK_WORDS            # CommonPipeline chia chunk 200 từ
 
 
 def _pipeline(spark, replay: bool = True) -> dict:
@@ -53,24 +54,39 @@ def _milvus_revisions(client, article_id: int) -> set:
     return {row["revision_id"] for row in rows}
 
 
+def _milvus_chunk_ids(client) -> set:
+    rows = client.query(collection_name=config.MILVUS_COLLECTION, filter="article_id > 0", output_fields=["chunk_id"],
+                        consistency_level="Strong", limit=10000)
+    return {row["chunk_id"] for row in rows}
+
+
 def _batch_text(article_id: int, n_words: int) -> str:
     return " ".join(f"batch{article_id}word{index}" for index in range(n_words))
 
 
-def _seed_batch_branch(spark, root: str) -> None:
-    """Giả lập nhánh batch: hai bảng Delta giống CommonPipeline ghi ra (chunk có title ở đầu, kèm embedding riêng)."""
+def _seed_batch_branch(spark, root: str, index_vectors: bool = False) -> None:
+    """Giả lập nhánh batch: hai bảng Delta giống CommonPipeline ghi ra (chunk có title ở đầu, kèm embedding).
+
+    Với index_vectors=True, chunk còn được ghi vào collection Milvus dùng chung bằng index_chunk của nhánh batch.
+    """
     rng = np.random.default_rng(7)
     articles, chunks = [], []
     for article_id, revision_id, title, n_words in (BATCH_ONLY, BATCH_OLDER, BATCH_NEWER):
         text = _batch_text(article_id, n_words)
         articles.append((article_id, revision_id, title, text))
         for index, passage in enumerate(split_chunks(text, BATCH_CHUNK_WORDS)):
-            chunks.append((article_id, revision_id, index, f"{title}\n\n{passage}",
-                           rng.standard_normal(384).astype(np.float32).tolist()))
+            vector = rng.standard_normal(embedding_config.EMBEDDING_DIM).astype(np.float32)
+            chunks.append((article_id, revision_id, index, embedding_config.chunk_content(title, passage),
+                           (vector / np.linalg.norm(vector)).tolist()))
     article_schema = "article_id long, revision_id long, title string, content string"
     chunk_schema = "article_id long, revision_id long, chunk_index int, content string, embedding array<float>"
     spark.createDataFrame(articles, article_schema).write.format("delta").save(f"{root}/batch/articles")
-    spark.createDataFrame(chunks, chunk_schema).write.format("delta").save(f"{root}/batch/chunks")
+    chunk_frame = spark.createDataFrame(chunks, chunk_schema)
+    chunk_frame.write.format("delta").save(f"{root}/batch/chunks")
+    if index_vectors:
+        from offline import tasks
+
+        tasks.index_chunk(chunk_frame, vector_store=config.MILVUS_URI, collection_name=config.MILVUS_COLLECTION)
 
 
 def test_end_to_end(spark, stream_env, monkeypatch):
@@ -78,7 +94,9 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     root = stream_env["BRONZE_PATH"].rsplit("/bronze/", 1)[0]
     monkeypatch.setattr(config, "BATCH_ARTICLE_PATH", f"{root}/batch/articles")
     monkeypatch.setattr(config, "BATCH_CHUNK_PATH", f"{root}/batch/chunks")
-    _seed_batch_branch(spark, root)
+    _seed_batch_branch(spark, root, index_vectors=True)
+    assert count_entities(client) == sum(len(split_chunks(_batch_text(a, n), BATCH_CHUNK_WORDS))
+                                         for a, _, _, n in (BATCH_ONLY, BATCH_OLDER, BATCH_NEWER))
     messages = list(wp.read_replay(FIXTURE))
 
     report = _pipeline(spark)
@@ -103,7 +121,7 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     # Bài có 2 lần UPDATED: silver/gold chỉ còn chunk của revision cuối, Milvus khớp n_chunks.
     final_text = clean_wikitext(next(m for m in messages if m["revision_id"] == FINAL_REVISION)["raw_wikitext"])
     multi = by_id[MULTI]
-    assert multi.revision_id == FINAL_REVISION and multi.n_chunks == len(split_chunks(final_text, 100))
+    assert multi.revision_id == FINAL_REVISION and multi.n_chunks == len(split_chunks(final_text, config.CHUNK_WORDS))
     for path in (config.SILVER_CHUNK_PATH, config.GOLD_CHUNK_PATH):
         rows = spark.read.format("delta").load(path).where(f"article_id = {MULTI}").collect()
         assert {row.revision_id for row in rows} == {FINAL_REVISION} and len(rows) == multi.n_chunks
@@ -115,14 +133,16 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     vector = client.query(collection_name=config.MILVUS_COLLECTION, filter=f'chunk_id == "{target_id}"',
                           output_fields=["embedding"], consistency_level="Strong")[0]["embedding"]
     hits = client.search(collection_name=config.MILVUS_COLLECTION, data=[vector], anns_field="embedding", limit=3,
-                         search_params={"metric_type": "IP", "params": {"ef": 64}}, consistency_level="Strong")[0]
+                         search_params={"metric_type": embedding_config.MILVUS_METRIC, "params": {}},
+                         consistency_level="Strong")[0]
     assert hits[0].get("id", hits[0].get("chunk_id")) == target_id
 
-    # Dimension và metric.
-    assert len(vector) == 768
+    # Dimension và metric: collection do index_chunk của nhánh batch tạo, job Silver ghi tiếp vào được.
+    assert len(vector) == embedding_config.EMBEDDING_DIM
     description = client.describe_collection(config.MILVUS_COLLECTION)
-    assert next(f for f in description["fields"] if f["name"] == "embedding")["params"]["dim"] == 768
-    assert client.describe_index(config.MILVUS_COLLECTION, "embedding_hnsw")["metric_type"] == "IP"
+    embedding_field = next(f for f in description["fields"] if f["name"] == "embedding")
+    assert embedding_field["params"]["dim"] == embedding_config.EMBEDDING_DIM
+    assert client.describe_index(config.MILVUS_COLLECTION, "embedding_idx")["metric_type"] == embedding_config.MILVUS_METRIC
 
     # Gộp batch + streaming: giữ revision lớn hơn.
     assert (by_id[BATCH_ONLY[0]].source, by_id[BATCH_ONLY[0]].revision_id) == ("batch", BATCH_ONLY[1])
@@ -130,10 +150,12 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     assert (by_id[BATCH_NEWER[0]].source, by_id[BATCH_NEWER[0]].revision_id) == ("batch", BATCH_NEWER[1])
     assert {row.revision_id for row in chunks_of[BATCH_OLDER[0]]} == {5003}
     assert {row.revision_id for row in chunks_of[BATCH_NEWER[0]]} == {BATCH_NEWER[1]}
-    assert _milvus_revisions(client, BATCH_OLDER[0]) == {5003}
-    assert _milvus_revisions(client, BATCH_NEWER[0]) == set()             # vector stream cũ bị aggregator dọn
-    stream_chunks = [row for row in chunks if row.source == "stream"]
-    assert count_entities(client) == len(stream_chunks)                   # wiki_passages khớp phần stream của Gold
+    assert _milvus_revisions(client, BATCH_ONLY[0]) == {BATCH_ONLY[1]}
+    assert _milvus_revisions(client, BATCH_OLDER[0]) == {5003}            # vector batch cũ bị job Silver xoá
+    assert _milvus_revisions(client, BATCH_NEWER[0]) == {BATCH_NEWER[1]}  # vector stream cũ bị aggregator dọn
+    # Collection dùng chung chứa đúng các chunk của Gold, của cả hai nhánh.
+    assert _milvus_chunk_ids(client) == {row.chunk_id for row in chunks}
+    assert count_entities(client) == len(chunks)
 
     # Bảng của CommonPipeline được đưa về cột của Gold: title tách khỏi đầu passage, các cột thiếu được tính lại.
     batch_only = by_id[BATCH_ONLY[0]]
@@ -149,7 +171,7 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     # Thống kê của aggregator.
     assert report["gold_full_article_by_source"] == {"stream": 17, "batch": 2}
     assert sum(report["gold_chunks_by_source"].values()) == len(chunks)
-    assert report["milvus"]["entities"] == len(stream_chunks)
+    assert report["milvus"]["entities"] == len(chunks)
     assert report["milvus"]["compaction_state"] == "Completed"
     assert len(report["milvus"]["persistent_segments"]) >= 1
     operations = {row.operation for row in spark.sql(f"DESCRIBE HISTORY delta.`{config.GOLD_CHUNK_PATH}`").collect()}
@@ -184,21 +206,20 @@ def test_end_to_end(spark, stream_env, monkeypatch):
     assert _milvus_revisions(client, 1005) == {9502}
     assert count_entities(client, "article_id == 1005") == abbey.n_chunks
     assert len(articles_final) == 19
-    assert count_entities(client) == sum(row.source == "stream" for row in chunks_final)
+    assert count_entities(client) == len(chunks_final)
 
-    # Chuẩn bị sharding: xuất một shard ra Parquet. Vector chỉ có cho chunk của nhánh streaming.
+    # Chuẩn bị sharding: xuất một shard ra Parquet. Mọi chunk của Gold đều có vector, của nhánh nào cũng vậy.
     for shard in (0, 2):
         out = f"{root}/export/shard_{shard}"
         summary = agg.export_shard(shard, out, spark, client)
         expected_chunks = [row for row in chunks_final if row.shard_id == shard]
-        expected_vectors = [row for row in expected_chunks if row.source == "stream"]
         exported_chunks = spark.read.parquet(f"{out}/chunks").collect()
         exported_vectors = spark.read.parquet(f"{out}/vectors").collect()
         assert summary == {"shard_id": shard, "articles": len({r.article_id for r in expected_chunks}),
-                           "chunks": len(expected_chunks), "vectors": len(expected_vectors)}
+                           "chunks": len(expected_chunks), "vectors": len(expected_chunks)}
         assert {row.shard_id for row in exported_chunks} == {shard}
-        assert {row.chunk_id for row in exported_vectors} == {row.chunk_id for row in expected_vectors}
-        assert all(len(row.embedding) == 768 for row in exported_vectors)
+        assert {row.chunk_id for row in exported_vectors} == {row.chunk_id for row in expected_chunks}
+        assert all(len(row.embedding) == embedding_config.EMBEDDING_DIM for row in exported_vectors)
     assert {row.article_id for row in spark.read.parquet(f"{root}/export/shard_2/full_article").collect()} == {25000007, 25000008}
 
 
@@ -236,7 +257,7 @@ def test_tombstone_removes_batch_article_of_same_revision(spark, stream_env, mon
     root = stream_env["BRONZE_PATH"].rsplit("/bronze/", 1)[0]
     monkeypatch.setattr(config, "BATCH_ARTICLE_PATH", f"{root}/batch/articles")
     monkeypatch.setattr(config, "BATCH_CHUNK_PATH", f"{root}/batch/chunks")
-    _seed_batch_branch(spark, root)
+    _seed_batch_branch(spark, root, index_vectors=True)
     agg.aggregate_delta(spark)
     assert {row.article_id for row in _gold(spark)[0]} == {BATCH_ONLY[0], BATCH_OLDER[0], BATCH_NEWER[0]}
 
@@ -246,3 +267,8 @@ def test_tombstone_removes_batch_article_of_same_revision(spark, stream_env, mon
     agg.aggregate_delta(spark)
     articles, chunks = _gold(spark)
     assert {row.article_id for row in articles} == {row.article_id for row in chunks} == {BATCH_OLDER[0], BATCH_NEWER[0]}
+    # Vector batch của bài định hướng cũng bị xoá khỏi collection dùng chung; hai bài còn lại giữ nguyên.
+    client = get_client()
+    assert count_entities(client, f"article_id == {BATCH_ONLY[0]}") == 0
+    assert _milvus_revisions(client, BATCH_OLDER[0]) == {BATCH_OLDER[1]}
+    assert _milvus_revisions(client, BATCH_NEWER[0]) == {BATCH_NEWER[1]}

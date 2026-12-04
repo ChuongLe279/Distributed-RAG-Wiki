@@ -1,8 +1,8 @@
 """Aggregate: gộp nhánh batch và nhánh streaming vào Gold, rồi bảo trì Delta và Milvus.
 
 Delta: mỗi bài giữ revision mới nhất của hai nhánh, chỉ ghi những bài khác với Gold, sau đó OPTIMIZE và VACUUM.
-Milvus: wiki_passages chỉ chứa vector streaming. Aggregator xoá vector streaming đã cũ hơn bản batch, chạy compaction
-và in thống kê.
+Milvus: nhánh batch và nhánh streaming ghi vào cùng một collection (src/embedding_config.py). Với bài có ở cả hai nhánh,
+aggregator xoá vector của revision cũ hơn revision được chọn vào Gold, rồi chạy compaction và in thống kê.
 
 Chỉ aggregator được ghi vào Gold.
 """
@@ -12,12 +12,13 @@ import logging
 import time
 from typing import Any
 
+from embedding_config import EMBEDDING_DIM, TITLE_SEPARATOR
 from common import config
 from common.deletes import delete_parquet_df, delete_vectors
 from common.milvus_store import count_entities, ensure_collection, get_client
-from common.schemas import CHUNK_COLUMNS, EMBEDDING_DIM, FULL_ARTICLE_COLUMNS
+from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS
 from common.spark import get_spark
-from medallion.silver_pyspark_dpr import create_article_table, create_chunk_table, ensure_silver_tables
+from medallion.silver_pyspark import create_article_table, create_chunk_table, ensure_silver_tables
 
 log = logging.getLogger("aggregator")
 
@@ -70,9 +71,10 @@ def _batch_to_gold(articles: Any, chunks: Any) -> tuple[Any, Any]:
 
     pair = ["article_id", "revision_id"]
     if "title" not in chunks.columns:
-        has_title = F.col("passage").startswith(F.concat(F.col("title"), F.lit("\n\n")))
+        has_title = F.col("passage").startswith(F.concat(F.col("title"), F.lit(TITLE_SEPARATOR)))
+        body_start = f"length(title) + {len(TITLE_SEPARATOR) + 1}"
         chunks = (chunks.join(articles.select(*pair, "title"), pair, "left")
-                  .withColumn("passage", F.when(has_title, F.expr("substring(passage, length(title) + 3)"))
+                  .withColumn("passage", F.when(has_title, F.expr(f"substring(passage, {body_start})"))
                               .otherwise(F.col("passage"))))
     if "chunk_id" not in chunks.columns:
         chunks = chunks.withColumn("chunk_id", F.concat_ws(":", "article_id", "revision_id", "chunk_idx"))
@@ -175,15 +177,23 @@ def aggregate_delta(spark: Any) -> dict[str, Any]:
         (DeltaTable.forPath(spark, config.GOLD_ARTICLE_PATH).alias("t")
          .merge(tombstones.alias("s"), "t.article_id = s.article_id AND t.revision_id < s.keep_revision")
          .whenMatchedDelete().execute())
-        # 5. Xoá vector streaming của các bài có bản batch mới hơn (job Silver không biết revision của batch).
-        stream_side = silver_articles.select("article_id", F.col("revision_id").alias("stream_revision"))
-        superseded = [
-            (row.article_id, row.revision_id)
-            for row in winners.where(F.col("source") == "batch").join(stream_side, "article_id")
-            .where(F.col("revision_id") > F.col("stream_revision")).select("article_id", "revision_id").collect()
-        ]
-        if superseded:
-            delete_vectors(get_client(), superseded)
+        # 5. Milvus: bài có ở cả hai nhánh chỉ giữ vector từ revision được chọn trở lên. Job Silver không biết revision
+        #    của batch, còn batch có thể ghi bản cũ sau khi Silver đã ghi bản mới. Bài streaming đã đánh dấu redirect,
+        #    định hướng hoặc rỗng thì mất cả vector batch cùng revision, như ở bước 4.
+        if has_batch:
+            batch_ids = batch_articles.select("article_id").distinct()
+            stale = (
+                winners.join(silver_articles.select("article_id"), "article_id", "left_semi")
+                .join(batch_ids, "article_id", "left_semi")
+                .select("article_id", F.col("revision_id").alias("keep_revision"))
+                .unionByName(tombstones.join(batch_ids, "article_id", "left_semi"))
+            )
+            pairs = [(row.article_id, row.keep_revision) for row in stale.collect()]
+            if pairs:
+                # aggregate_delta chạy trước maintain_milvus, nên collection có thể chưa có (đã xoá để tạo lại) hoặc
+                # chưa nạp; ensure_collection tạo hoặc kiểm tra rồi nạp nó trước khi xoá theo điều kiện.
+                client = get_client()
+                delete_vectors(client, pairs, ensure_collection(client))
     finally:
         changed.unpersist()
         winners.unpersist()
@@ -259,7 +269,8 @@ def milvus_stats(client: Any) -> dict[str, Any]:
 def export_shard(shard_id: int, out_path: str, spark: Any | None = None, client: Any | None = None) -> dict[str, int]:
     """Xuất một shard ra Parquet để nạp vào các node phân tán.
 
-    Ghi full_article và chunks (từ Gold), vectors (từ Milvus, nên chỉ có vector streaming) dưới ``out_path``.
+    Ghi full_article và chunks (từ Gold), vectors (từ collection Milvus dùng chung: vector của nhánh streaming, và của
+    nhánh batch nếu batch đã ghi vào collection này) dưới ``out_path``.
     """
     import numpy as np
     import pandas as pd

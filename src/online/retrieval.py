@@ -1,6 +1,7 @@
 """Hybrid retrieval over the Wikipedia Delta chunks and their Milvus index."""
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -14,6 +15,11 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Allow direct execution: the model and collection come from src/embedding_config.py, shared with batch and streaming.
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+from embedding_config import EMBEDDING_MODEL, MILVUS_COLLECTION, MILVUS_METRIC  # noqa: E402
+
 CHUNK_FIELDS = ["article_id", "revision_id", "chunk_index", "content"]
 
 
@@ -88,13 +94,13 @@ class OnlineRetrieval:
             return []
         if self.embeddings is None:
             self.embeddings = HuggingFaceEmbeddings(
-                model_name="BAAI/bge-m3", encode_kwargs={"normalize_embeddings": True}
+                model_name=EMBEDDING_MODEL, encode_kwargs={"normalize_embeddings": True}
             )
         results = self.vector_store.search(
-            collection_name="wiki_chunks_v2",
+            collection_name=MILVUS_COLLECTION,
             data=[self.embeddings.embed_query(query) for query in expanded_queries],
             anns_field="embedding",
-            search_params={"metric_type": "COSINE", "params": {}},
+            search_params={"metric_type": MILVUS_METRIC, "params": {}},
             output_fields=CHUNK_FIELDS,
             limit=self.top_k,
         )

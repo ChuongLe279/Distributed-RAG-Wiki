@@ -1,15 +1,16 @@
-"""Test tích hợp Silver: Bronze -> Silver (làm sạch, chunk, embed DPR, Milvus, xoá bản cũ)."""
+"""Test tích hợp Silver: Bronze -> Silver (làm sạch, chunk, embed BGE-M3, Milvus, xoá bản cũ)."""
 import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+import embedding_config
 from common import config
 from common.milvus_store import count_entities, get_client
 from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS
 from common.wikitext import clean_wikitext, split_chunks
-from medallion import silver_pyspark_dpr as silver
+from medallion import silver_pyspark as silver
 from producer import wiki_kafka_producer as wp
 from workers import article_workers as aw
 
@@ -67,13 +68,13 @@ def test_silver_end_to_end(spark, stream_env):
     multi = next(row for row in articles if row.article_id == MULTI)
     final_text = clean_wikitext(next(m for m in messages if m["revision_id"] == FINAL_REVISION)["raw_wikitext"])
     assert multi.revision_id == FINAL_REVISION and multi.clean_text == final_text
-    assert multi.n_words == len(final_text.split()) and multi.n_chunks == len(split_chunks(final_text, 100))
+    assert multi.n_words == len(final_text.split()) and multi.n_chunks == len(split_chunks(final_text, config.CHUNK_WORDS))
     multi_chunks = sorted((row for row in chunks if row.article_id == MULTI), key=lambda row: row.chunk_idx)
     assert {row.revision_id for row in multi_chunks} == {FINAL_REVISION}
-    assert [row.passage for row in multi_chunks] == split_chunks(final_text, 100)
+    assert [row.passage for row in multi_chunks] == split_chunks(final_text, config.CHUNK_WORDS)
     assert [row.chunk_id for row in multi_chunks] == [f"{MULTI}:{FINAL_REVISION}:{i}" for i in range(multi.n_chunks)]
 
-    # Mọi bài: chunk rời nhau, đủ 100 từ trừ khối cuối, khớp full_article.
+    # Mọi bài: chunk rời nhau, đủ CHUNK_WORDS từ trừ khối cuối, khớp full_article.
     by_article = {}
     for row in chunks:
         by_article.setdefault(row.article_id, []).append(row)
@@ -82,7 +83,7 @@ def test_silver_end_to_end(spark, stream_env):
         rows = sorted(by_article[article.article_id], key=lambda row: row.chunk_idx)
         assert len(rows) == article.n_chunks and [row.chunk_idx for row in rows] == list(range(len(rows)))
         assert all(row.n_words == len(row.passage.split()) for row in rows)
-        assert all(row.n_words == 100 for row in rows[:-1]) and 1 <= rows[-1].n_words <= 100
+        assert all(row.n_words == config.CHUNK_WORDS for row in rows[:-1]) and 1 <= rows[-1].n_words <= config.CHUNK_WORDS
         assert " ".join(row.passage for row in rows).split() == article.clean_text.split()
         assert all(row.title == article.title and row.source == "stream" for row in rows)
         assert all(row.shard_id == config.shard_id(row.article_id) == article.shard_id for row in rows)
@@ -99,25 +100,32 @@ def test_silver_end_to_end(spark, stream_env):
     assert count_entities(client, f"article_id == {MULTI}") == multi.n_chunks
     assert count_entities(client, f"article_id == {MULTI} and revision_id < {FINAL_REVISION}") == 0
     assert count_entities(client, f"article_id in [{DISAMBIGUATION}, {REDIRECT}]") == 0
-    stored = _milvus_rows(client, "article_id > 0", ["chunk_id", "article_id", "revision_id", "shard_id", "source"])
+    stored = _milvus_rows(client, "article_id > 0",
+                          ["chunk_id", "article_id", "revision_id", "chunk_index", "shard_id", "source", "content"])
     assert {row["chunk_id"] for row in stored} == {row.chunk_id for row in chunks}
     assert all(row["source"] == "stream" and row["shard_id"] == config.shard_id(row["article_id"]) for row in stored)
+    # Trường content và chunk_index theo cách nhánh batch ghi, để phần online đọc được chunk streaming.
+    by_chunk_id = {row.chunk_id: row for row in chunks}
+    for row in stored:
+        chunk = by_chunk_id[row["chunk_id"]]
+        assert row["chunk_index"] == chunk.chunk_idx
+        assert row["content"] == embedding_config.chunk_content(chunk.title, chunk.passage)
 
-    # Dimension và metric.
+    # Dimension và metric: cùng model BGE-M3 và metric COSINE với nhánh batch và phần online.
     description = client.describe_collection(config.MILVUS_COLLECTION)
     embedding_field = next(field for field in description["fields"] if field["name"] == "embedding")
-    assert embedding_field["params"]["dim"] == 768
-    index = client.describe_index(config.MILVUS_COLLECTION, "embedding_hnsw")
-    assert index["metric_type"] == "IP" and index["index_type"] == "HNSW"
+    assert embedding_field["params"]["dim"] == embedding_config.EMBEDDING_DIM
+    index = client.describe_index(config.MILVUS_COLLECTION, "embedding_idx")
+    assert index["metric_type"] == embedding_config.MILVUS_METRIC
     target_id = multi_chunks[0].chunk_id
     vector = _milvus_rows(client, f'chunk_id == "{target_id}"', ["embedding"])[0]["embedding"]
-    assert len(vector) == 768
-    assert abs(float(np.linalg.norm(vector)) - 1.0) > 1e-3            # không chuẩn hoá L2
+    assert len(vector) == embedding_config.EMBEDDING_DIM
+    assert abs(float(np.linalg.norm(vector)) - 1.0) < 1e-3            # đã chuẩn hoá L2
 
     # Search bằng vector của một chunk thuộc revision cuối trả về đúng chunk đó ở top-1.
     hits = client.search(
         collection_name=config.MILVUS_COLLECTION, data=[vector], anns_field="embedding", limit=3,
-        search_params={"metric_type": "IP", "params": {"ef": 64}}, output_fields=["revision_id"],
+        search_params={"metric_type": embedding_config.MILVUS_METRIC, "params": {}}, output_fields=["revision_id"],
         consistency_level="Strong",
     )[0]
     assert hits[0].get("id", hits[0].get("chunk_id")) == target_id and hits[0]["entity"]["revision_id"] == FINAL_REVISION

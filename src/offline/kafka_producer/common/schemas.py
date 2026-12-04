@@ -1,4 +1,7 @@
-"""Định nghĩa cấu trúc dữ liệu dùng chung cho cả pipeline: message Kafka, bảng Delta và collection Milvus."""
+"""Định nghĩa cấu trúc dữ liệu dùng chung cho cả pipeline: message Kafka và bảng Delta.
+
+Schema của collection Milvus nằm ở src/embedding_config.py vì nhánh batch cũng ghi vào collection đó.
+"""
 from datetime import datetime
 from typing import Any
 
@@ -24,9 +27,6 @@ CHUNK_COLUMNS = [
     "chunk_id", "article_id", "revision_id", "chunk_idx", "title", "passage",
     "n_words", "source", "shard_id",
 ]
-
-EMBEDDING_DIM = 768
-MILVUS_METRIC = "IP"
 
 
 def make_chunk_id(article_id: int, revision_id: int, chunk_idx: int) -> str:
@@ -61,40 +61,3 @@ def validate_message(message: Any) -> str | None:
     if parsed.tzinfo is None:
         return "event_time thiếu múi giờ"
     return None
-
-
-# Milvus
-
-MILVUS_PASSAGE_MAX_BYTES = 8192
-HNSW_PARAMS = {"M": 16, "efConstruction": 200}
-
-
-def build_milvus_schema():
-    """Tạo schema cho collection wiki_passages: vector DPR, văn bản passage và vector BM25 (để tìm theo từ khoá)."""
-    from pymilvus import DataType, Function, FunctionType, MilvusClient
-
-    schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
-    schema.add_field("chunk_id", DataType.VARCHAR, is_primary=True, max_length=64)
-    schema.add_field("article_id", DataType.INT64)
-    schema.add_field("revision_id", DataType.INT64)
-    schema.add_field("shard_id", DataType.INT32)
-    schema.add_field("source", DataType.VARCHAR, max_length=8)
-    schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=EMBEDDING_DIM)
-    schema.add_field("passage", DataType.VARCHAR, max_length=MILVUS_PASSAGE_MAX_BYTES, enable_analyzer=True)
-    schema.add_field("passage_sparse", DataType.SPARSE_FLOAT_VECTOR)
-    schema.add_function(Function(
-        name="passage_bm25", function_type=FunctionType.BM25,
-        input_field_names=["passage"], output_field_names=["passage_sparse"],
-    ))
-    return schema
-
-
-def build_milvus_index_params(client):
-    """Index HNSW (IP) cho embedding, INVERTED cho article_id (xoá nhanh theo bài), BM25 cho passage_sparse."""
-    index_params = client.prepare_index_params()
-    index_params.add_index(field_name="embedding", index_name="embedding_hnsw", index_type="HNSW",
-                           metric_type=MILVUS_METRIC, params=HNSW_PARAMS)
-    index_params.add_index(field_name="article_id", index_name="article_id_idx", index_type="INVERTED")
-    index_params.add_index(field_name="passage_sparse", index_name="passage_bm25_idx",
-                           index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
-    return index_params
