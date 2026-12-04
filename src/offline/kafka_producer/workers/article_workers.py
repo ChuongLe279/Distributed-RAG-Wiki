@@ -126,7 +126,7 @@ def main() -> None:
     parser.add_argument("--trigger-seconds", type=int, default=5)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    spark = get_spark("article-workers")
+    spark = get_spark("article-workers", cores=config.WORKERS_CORES)
     spark.sparkContext.setLogLevel("WARN")
     try:
         run_workers(spark, once=args.once, trigger_seconds=args.trigger_seconds)

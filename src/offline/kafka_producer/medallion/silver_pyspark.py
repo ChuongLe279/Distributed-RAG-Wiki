@@ -255,7 +255,8 @@ def main() -> None:
     parser.add_argument("--trigger-seconds", type=int, default=10)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    spark = get_spark("silver")
+    # Một executor SILVER_CORES core, mỗi lúc một task: một bản bge-m3, embed bằng SILVER_CORES luồng.
+    spark = get_spark("silver", cores=config.SILVER_CORES, task_cpus=config.SILVER_CORES)
     spark.sparkContext.setLogLevel("WARN")
     try:
         run_silver(spark, once=args.once, trigger_seconds=args.trigger_seconds)

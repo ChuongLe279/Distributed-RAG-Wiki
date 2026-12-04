@@ -350,7 +350,7 @@ def main() -> None:
     if args.export_shard is not None and not args.out:
         parser.error("--export-shard cần --out.")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    spark = get_spark("storage-aggregator")
+    spark = get_spark("storage-aggregator", cores=config.AGGREGATOR_CORES)
     spark.sparkContext.setLogLevel("WARN")
     client = get_client()
     try:
