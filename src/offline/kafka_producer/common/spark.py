@@ -1,9 +1,18 @@
 """Tạo SparkSession và bảng Delta cho các job. Cấu hình Delta, Kafka và MinIO nằm trong docker/spark-defaults.conf."""
 import logging
 import os
+import time
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+# Số lần chạy builder khi job khác đang tạo cùng bảng; lần thử thứ k+1 chờ k * CREATE_RETRY_SECONDS giây.
+CREATE_ATTEMPTS = 5
+CREATE_RETRY_SECONDS = 1.0
+# Mã lỗi Delta khi job kia đã bắt đầu tạo bảng nhưng chưa ghi xong commit đầu tiên. Trên S3, thư mục _delta_log đã có
+# mà chưa có commit: thư mục bảng "không rỗng mà chưa phải bảng Delta". Trên ổ local, commit được ghi ra file tạm rồi
+# mới đổi tên: trong lúc đó _delta_log có file nhưng bảng "không tồn tại".
+TABLE_BEING_CREATED = frozenset({"DELTA_CREATE_TABLE_WITH_NON_EMPTY_LOCATION", "DELTA_TABLE_NOT_FOUND"})
 
 
 def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driver_memory: str = "512m") -> Any:
@@ -24,21 +33,33 @@ def get_spark(app_name: str, cores: int = 1, executor_memory: str = "600m", driv
     )
 
 
-def create_table_if_missing(spark: Any, builder: Any, path: str) -> None:
+def create_table_if_missing(spark: Any, builder: Any, path: str, attempts: int = CREATE_ATTEMPTS,
+                            retry_seconds: float = CREATE_RETRY_SECONDS) -> None:
     """Chạy ``builder`` (``DeltaTable.createIfNotExists(spark).location(path)...``) để tạo bảng nếu chưa có.
 
     Các job khởi động cùng lúc có thể cùng tạo một bảng: workers và Silver cùng tạo Bronze, Silver và aggregator cùng tạo
-    các bảng Silver. Delta chỉ cho một lần tạo thành công, job còn lại nhận lỗi ghi đồng thời. Khi đó chạy lại
-    ``builder`` một lần: transaction mới đọc lại log, thấy bảng đã có nên không tạo nữa. Không hỏi isDeltaTable, vì hàm
-    này đọc bản log còn cache trong JVM, nên vẫn trả về False ngay sau lỗi. Lỗi khác, hoặc lần chạy lại vẫn lỗi, thì báo lên.
+    các bảng Silver. Delta chỉ cho một lần tạo thành công. Job còn lại nhận lỗi ghi đồng thời, hoặc một lỗi trong
+    ``TABLE_BEING_CREATED`` nếu nó kiểm tra đúng lúc job kia đã tạo ``_delta_log`` mà chưa ghi xong commit đầu. Khi đó
+    đợi một chút rồi chạy lại ``builder``: transaction mới đọc lại log, thấy bảng đã có nên không tạo nữa. Không hỏi
+    isDeltaTable, vì hàm này đọc bản log còn cache trong JVM, nên vẫn trả về False ngay sau lỗi. Lỗi khác, hoặc vẫn lỗi
+    sau ``attempts`` lần, thì báo lên.
     """
     from delta.exceptions import (
         ConcurrentWriteException, DeltaConcurrentModificationException, MetadataChangedException, ProtocolChangedException,
     )
+    from pyspark.errors import AnalysisException
 
-    try:
-        builder.execute()
-    except (ConcurrentWriteException, DeltaConcurrentModificationException, MetadataChangedException,
-            ProtocolChangedException) as error:
-        log.info("Job khác vừa tạo bảng %s (%s); chạy lại createIfNotExists.", path, type(error).__name__)
-        builder.execute()
+    concurrent = (ConcurrentWriteException, DeltaConcurrentModificationException, MetadataChangedException,
+                  ProtocolChangedException)
+    for attempt in range(1, attempts + 1):
+        try:
+            builder.execute()
+            return
+        except (*concurrent, AnalysisException) as error:
+            being_created = isinstance(error, concurrent) or error.getCondition() in TABLE_BEING_CREATED
+            if not being_created or attempt == attempts:
+                raise
+            wait = retry_seconds * attempt
+            log.info("Job khác đang tạo bảng %s (%s); chạy lại createIfNotExists sau %g giây.",
+                     path, type(error).__name__, wait)
+            time.sleep(wait)
