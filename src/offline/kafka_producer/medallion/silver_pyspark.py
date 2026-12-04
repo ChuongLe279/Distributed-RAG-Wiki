@@ -22,7 +22,7 @@ from common import config
 from common.deletes import delete_parquet, delete_vectors
 from common.milvus_store import ensure_collection, get_client
 from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS
-from common.spark import get_spark
+from common.spark import create_table_if_missing, get_spark
 from common.wikitext import KIND_OK, classify_and_clean, split_chunks
 from medallion.bronze_ingestion import ensure_bronze_table
 
@@ -39,24 +39,26 @@ def create_article_table(spark: Any, path: str) -> None:
     """Tạo bảng full_article (Silver hoặc Gold) nếu chưa có."""
     from delta.tables import DeltaTable
 
-    (DeltaTable.createIfNotExists(spark).location(path)
+    builder = (DeltaTable.createIfNotExists(spark).location(path)
      .addColumn("article_id", "BIGINT").addColumn("revision_id", "BIGINT")
      .addColumn("title", "STRING").addColumn("clean_text", "STRING")
      .addColumn("n_words", "INT").addColumn("n_chunks", "INT")
      .addColumn("updated_at", "TIMESTAMP").addColumn("source", "STRING")
-     .addColumn("shard_id", "INT").partitionedBy("shard_id").execute())
+     .addColumn("shard_id", "INT").partitionedBy("shard_id"))
+    create_table_if_missing(spark, builder, path)
 
 
 def create_chunk_table(spark: Any, path: str) -> None:
     """Tạo bảng chunks (Silver hoặc Gold) nếu chưa có."""
     from delta.tables import DeltaTable
 
-    (DeltaTable.createIfNotExists(spark).location(path)
+    builder = (DeltaTable.createIfNotExists(spark).location(path)
      .addColumn("chunk_id", "STRING").addColumn("article_id", "BIGINT")
      .addColumn("revision_id", "BIGINT").addColumn("chunk_idx", "INT")
      .addColumn("title", "STRING").addColumn("passage", "STRING")
      .addColumn("n_words", "INT").addColumn("source", "STRING")
-     .addColumn("shard_id", "INT").partitionedBy("shard_id").execute())
+     .addColumn("shard_id", "INT").partitionedBy("shard_id"))
+    create_table_if_missing(spark, builder, path)
 
 
 def ensure_silver_tables(spark: Any) -> None:
@@ -65,9 +67,10 @@ def ensure_silver_tables(spark: Any) -> None:
 
     create_article_table(spark, config.SILVER_ARTICLE_PATH)
     create_chunk_table(spark, config.SILVER_CHUNK_PATH)
-    (DeltaTable.createIfNotExists(spark).location(config.SILVER_STATE_PATH)
+    builder = (DeltaTable.createIfNotExists(spark).location(config.SILVER_STATE_PATH)
      .addColumn("article_id", "BIGINT").addColumn("revision_id", "BIGINT")
-     .addColumn("kind", "STRING").addColumn("processed_at", "TIMESTAMP").execute())
+     .addColumn("kind", "STRING").addColumn("processed_at", "TIMESTAMP"))
+    create_table_if_missing(spark, builder, config.SILVER_STATE_PATH)
 
 
 # UDF

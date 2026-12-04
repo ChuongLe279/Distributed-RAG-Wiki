@@ -2,6 +2,7 @@
 from typing import Any
 
 from common import config
+from common.spark import create_table_if_missing
 
 BRONZE_COLUMNS = [
     "article_id", "revision_id", "title", "raw_wikitext", "event_type", "event_time", "source",
@@ -37,7 +38,7 @@ def ensure_bronze_table(spark: Any) -> None:
     """Tạo bảng Bronze nếu chưa có. Phải gọi trước khi chạy worker, vì hai worker cùng tạo bảng sẽ bị xung đột."""
     from delta.tables import DeltaTable
 
-    (DeltaTable.createIfNotExists(spark)
+    builder = (DeltaTable.createIfNotExists(spark)
      .location(config.BRONZE_PATH)
      .addColumn("article_id", "BIGINT")
      .addColumn("revision_id", "BIGINT")
@@ -51,5 +52,5 @@ def ensure_bronze_table(spark: Any) -> None:
      .addColumn("kafka_offset", "BIGINT")
      .addColumn("ingest_time", "TIMESTAMP")
      .addColumn("ingest_date", "DATE")
-     .partitionedBy("ingest_date")
-     .execute())
+     .partitionedBy("ingest_date"))
+    create_table_if_missing(spark, builder, config.BRONZE_PATH)
