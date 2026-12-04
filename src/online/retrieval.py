@@ -1,16 +1,197 @@
-"""Placeholder"""
-from dataclasses import dataclass
+"""Hybrid retrieval over the Wikipedia Delta chunks and their Milvus index."""
+import os
+import re
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+
+from deltalake import DeltaTable
+from dotenv import load_dotenv
+from langchain_core.documents import Document
+from langchain_huggingface import HuggingFaceEmbeddings
+from pymilvus import MilvusClient
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CHUNK_FIELDS = ["article_id", "revision_id", "chunk_index", "content"]
+
+
+def chunk_document(row: dict) -> Document:
+    metadata = {key: row[key] for key in CHUNK_FIELDS if key != "content"}
+    metadata["chunk_id"] = "{article_id}:{revision_id}:{chunk_index}".format(**metadata)
+    return Document(page_content=row["content"], metadata=metadata)
+
 
 @dataclass
-class Retrieval:
-    def query_expansion(self):
-        pass
-    def lexical_search(self):
-        pass
-    def semantic_search(self):
-        pass
-    def reciprocal_rank_fusion(self):
-        pass
-    def gemini_answering(self, doc: str):
-        pass
+class OnlineRetrieval:
+    fusion_template: str = (
+        "Generate five alternative search questions for retrieving Wikipedia excerpts. "
+        "Use the language of the original question. Return only the questions, "
+        "one per line, without numbering or bullets. "
+        "Original question: {question}"
+    )
+    answer_template: str = (
+        "Answer the question in one or two simple paragraph, using only the information below. "
+        "If the information is not enough, say you don't know.\n\n"
+        "Question: {question}\n\nContext:\n{context}"
+    )
+    client: MilvusClient | None = None
+    embeddings: HuggingFaceEmbeddings | None = None
+    parquet: str = str(ROOT / "data" / "processed" / "delta" / "chunks")
+    top_k: int = 5
 
+    def __post_init__(self):
+        load_dotenv(ROOT / ".env")
+        if self.top_k < 1:
+            raise ValueError("top_k must be positive")
+
+    def query_expansion(self, question: str) -> list[str]:
+        prompt = self.fusion_template.format(question=question)
+        queries = [question]
+        seen = {question.casefold()}
+        for _ in range(2):
+            for line in self.gemini_answering(prompt).splitlines():
+                query = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line.strip()).strip()
+                if query and query.casefold() not in seen:
+                    queries.append(query)
+                    seen.add(query.casefold())
+                    if len(queries) == 6:
+                        return queries
+            prompt += "\nAvoid repeating these questions:\n" + "\n".join(queries)
+        raise RuntimeError("Gemini returned fewer than five distinct alternative questions.")
+
+    def lexical_search(self, expanded_queries: list[str]) -> list[list[Document]]:
+        if not expanded_queries:
+            return []
+        rows = DeltaTable(self.parquet).to_pyarrow_table(columns=CHUNK_FIELDS).to_pylist()
+        vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", sublinear_tf=True)
+        tokenize = vectorizer.build_tokenizer()
+        documents = [chunk_document(row) for row in rows if tokenize(row["content"] or "")]
+        if not documents:
+            return [[] for _ in expanded_queries]
+
+        matrix = vectorizer.fit_transform(doc.page_content for doc in documents)
+        scores = (vectorizer.transform(expanded_queries) @ matrix.T).tocsr() # type: ignore
+        rankings = []
+        for row in scores:
+            hits = sorted(zip(row.indices, row.data), key=lambda hit: (-hit[1], hit[0]))
+            rankings.append([documents[index] for index, _ in hits[:self.top_k]])
+        return rankings
+
+    @cached_property
+    def vector_store(self) -> MilvusClient:
+        return self.client or MilvusClient(uri=os.getenv("MILVUS_URI", "http://localhost:19530"))
+
+    def semantic_search(self, expanded_queries: list[str]) -> list[list[Document]]:
+        if not expanded_queries:
+            return []
+        if self.embeddings is None:
+            self.embeddings = HuggingFaceEmbeddings(
+                model_name="BAAI/bge-m3", encode_kwargs={"normalize_embeddings": True}
+            )
+        results = self.vector_store.search(
+            collection_name="wiki_chunks_v2",
+            data=[self.embeddings.embed_query(query) for query in expanded_queries],
+            anns_field="embedding",
+            search_params={"metric_type": "COSINE", "params": {}},
+            output_fields=CHUNK_FIELDS,
+            limit=self.top_k,
+        )
+        return [[chunk_document(hit["entity"]) for hit in hits] for hits in results]
+
+    def reciprocal_rank_fusion(self, results: list[list[Document]], k: int = 60):
+        if k < 1:
+            raise ValueError("k must be positive")
+        scores = {}
+        documents = {}
+        for ranking in results:
+            seen = set()
+            for rank, document in enumerate(ranking):
+                key = document.metadata["chunk_id"]
+                if key not in seen:
+                    scores[key] = scores.get(key, 0.0) + 1 / (k + rank)
+                    documents[key] = document
+                    seen.add(key)
+        return [(documents[key], scores[key]) for key in sorted(scores, key=scores.get, reverse=True)] # type: ignore
+
+    def format_qa_pair(self, questions: list[str], answers: list[str]) -> str:
+        return "\n\n".join(
+            f"Question {i}: {question}\nAnswer {i}: {answer}"
+            for i, (question, answer) in enumerate(zip(questions, answers), start=1)
+        )
+
+    def answer_with_sources(self, question: str, *, verbose: bool = False) -> dict:
+        question = question.strip()
+        if not question:
+            raise ValueError("question must contain text")
+        if verbose:
+            print(f"Câu hỏi gốc\n{question}", flush=True)
+        queries = self.query_expansion(question)
+        if verbose:
+            print("\n5 câu hỏi mở rộng")
+            for number, query in enumerate(queries[1:], start=1):
+                print(f"{number}. {query}", flush=True)
+        lexical = self.lexical_search(queries)
+        semantic = self.semantic_search(queries)
+        ranked = self.reciprocal_rank_fusion(lexical + semantic)[:self.top_k]
+        if not ranked:
+            return {"answer": "No matching Wikipedia excerpts were found.", "sources": []}
+        lexical_ids = {doc.metadata["chunk_id"] for hits in lexical for doc in hits}
+        semantic_ids = {doc.metadata["chunk_id"] for hits in semantic for doc in hits}
+        dates_path = str(Path(self.parquet).with_name("article_creation"))
+        dates = {}
+        if DeltaTable.is_deltatable(dates_path):
+            ids = list({doc.metadata["article_id"] for doc, _ in ranked})
+            rows = DeltaTable(dates_path).to_pyarrow_table(filters=[("article_id", "in", ids)])
+            dates = {row["article_id"]: row for row in rows.to_pylist()}
+        sources = []
+        for doc, _ in ranked:
+            meta = doc.metadata
+            first = dates.get(meta["article_id"], {})
+            methods = []
+            if meta["chunk_id"] in lexical_ids:
+                methods.append("Delta · TF-IDF")
+            if meta["chunk_id"] in semantic_ids:
+                methods.append("Milvus · BGE")
+            sources.append({**meta, "created_at": first.get("created_at"),
+                            "first_revision_id": first.get("first_revision_id"),
+                            "methods": methods, "excerpt": doc.page_content})
+        context = "\n\n".join(
+            f"[{doc.metadata['chunk_id']}] {doc.page_content}" for doc, _ in ranked
+        )
+        if verbose:
+            for source in sources:
+                print(f"Article {source['article_id']} | Created: {source['created_at'] or 'unknown'}", flush=True)
+            print(f"\nCác đoạn văn liên quan\n{context}", flush=True)
+        answer = self.gemini_answering(self.answer_template.format(question=question, context=context))
+        return {"answer": answer, "sources": sources}
+
+    def retrieve_and_rag(self, question: str, *, verbose: bool = False) -> str:
+        return self.answer_with_sources(question, verbose=verbose)["answer"]
+
+    def gemini_answering(self, doc: str) -> str:
+        from google import genai
+
+        key = os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API")
+        if not key:
+            raise ValueError("Set GEMINI_API_KEY or GEMINI_API in the project .env file.")
+        with genai.Client(api_key=key) as client:
+            response = client.models.generate_content(
+                model=os.getenv("GEMINI_MODEL") or "gemini-2.5-flash", contents=doc
+            )
+            if not response.text:
+                raise RuntimeError("Gemini returned no answer text.")
+            return response.text
+
+    def run(self, question: str) -> str:
+        return self.retrieve_and_rag(question)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.stdout.reconfigure(encoding="utf-8") # type: ignore
+    question = "Apache Kafka là gì và được dùng để xử lý dữ liệu thời gian thực như thế nào?"
+    answer = OnlineRetrieval().retrieve_and_rag(question, verbose=True)
+    print(f"\nCâu trả lời cuối cùng\n{answer}")
