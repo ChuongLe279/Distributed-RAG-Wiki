@@ -208,7 +208,24 @@ Các biến môi trường hay dùng (giá trị mặc định nằm trong `comm
 
 ## Bộ nhớ
 
-`spark-worker` được giới hạn 6144m. Tiến trình Python của Silver nạp BGE-M3 tốn khoảng 2,5-3 GB (đo trên máy host: đỉnh 2,2 GB khi `ENCODER_BATCH=8`), ngoài ra còn daemon của worker và tối đa ba executor. Mức giới hạn này mới là ước tính; xem mức dùng thật bằng `docker stats`.
+Bảng dưới ghi mức dùng cao nhất theo `docker stats`, đo trong ba kịch bản: test tích hợp, replay, và ba job ở mục "Chạy các job" cùng hoạt động, với aggregator chạy theo chu kỳ (BGE-M3, `ENCODER_BATCH=8`, dữ liệu mẫu nhỏ). `app` và `spark-worker` đạt đỉnh ở kịch bản cuối. Số trong ngoặc là bộ nhớ ẩn danh (anon) đọc từ cgroup; phần còn lại chủ yếu là page cache, kernel tự thu hồi được khi cần.
+
+| Container | `mem_limit` | Đỉnh đo được |
+|---|---|---|
+| `app` | 5120m | 3,7 GiB (3,6 GiB) |
+| `spark-worker` | 7680m | 5,6 GiB (5,2 GiB) |
+| `milvus` | 1792m | 0,2 GiB, khi mới có vài chục vector |
+| `kafka` | 768m | 0,5 GiB |
+| `minio` | 512m | 0,3 GiB |
+| `spark-master` | 384m | 0,2 GiB |
+| `etcd` | 256m | 50 MiB |
+| `producer` | 512m | 12 MiB, ở chế độ replay |
+
+- Driver của cả ba job đều chạy trong `app`. Với giới hạn cũ 2048m, kernel đã kill JVM của một driver vì hết bộ nhớ. Khi aggregator chạy theo chu kỳ, bộ nhớ của `app` còn tăng chậm sau mỗi lượt.
+- Với giới hạn cũ 6144m, `spark-worker` không bị kill, nhưng docker stats báo 93% và cgroup chạm giới hạn gần 300 nghìn lần, tức kernel phải thu hồi bộ nhớ liên tục. Số trong bảng được đo sau khi đã nới giới hạn.
+- Lúc cao nhất, cả stack dùng khoảng 10,3 GiB (bộ nhớ ẩn danh 9,6 GiB); tổng các `mem_limit` là 17,1 GiB. Khi chạy trên WSL 2, Docker Desktop mặc định chỉ được dùng một nửa RAM của máy, nên máy 16 GB (khoảng 8 GB cho Docker) không đủ để ba job chạy cùng lúc. Muốn chạy trên máy đó thì phải tăng `memory` trong `.wslconfig` lên khoảng 13 GB, khi đó Windows chỉ còn khoảng 3 GB.
+- RAM của Milvus tăng theo số chunk đã nạp. Ước tính mỗi chunk tốn khoảng 8 KB (vector 1024 chiều x 4 byte cùng đồ thị HNSW, trường `content`, vector BM25). Tính thêm khoảng 0,2 GiB nền và bộ nhớ tạm khi build index thì 1792m đủ cho khoảng 130 nghìn chunk. Nạp nhiều hơn thì phải tăng `mem_limit` của `milvus`.
+- `producer` mới được đo ở chế độ replay; chế độ live chưa đo nên giới hạn vẫn để 512m.
 
 `spark.python.factory.idleWorkerMaxPoolSize 1` trong `docker/spark-defaults.conf` chỉ cho mỗi executor giữ tối đa một tiến trình Python rảnh để dùng lại, nên executor không giữ nhiều bản model cùng lúc. File này được copy vào image, nên sửa xong phải build lại (`docker compose up -d --build`).
 
@@ -258,7 +275,7 @@ Trước khi gộp hai nhánh, streaming ghi vào collection `wiki_passages` (DP
 - Revision bị xoá hoặc bị ẩn trước khi kịp tải nội dung thì bị bỏ qua.
 - Phần online tìm theo từ khoá (TF-IDF) trên bảng Delta local của nhánh batch, nên chunk streaming chỉ tìm được qua Milvus (tìm theo vector). Trường BM25 `content_sparse` trong Milvus chưa được dùng.
 - Hai nhánh làm sạch wikitext theo hai cách khác nhau (batch dùng `mwparserfromhell`, streaming dùng `common/wikitext.py`). Nếu cùng một revision có ở cả hai nhánh, Gold giữ bản streaming còn Milvus giữ bản được ghi sau cùng (vì trùng `chunk_id`).
-- Đo bộ nhớ thật của `spark-worker` trong container: giới hạn 6144m hiện tại mới là ước tính.
+- Đo bộ nhớ của Milvus sau khi nạp dữ liệu thật và của producer ở chế độ live.
 
 ## Dừng
 
