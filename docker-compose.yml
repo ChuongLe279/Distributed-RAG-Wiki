@@ -128,6 +128,8 @@ services:
       timeout: 10s
       retries: 5
 
+  # Milvus duy nhất của dự án. Container nối vào milvus:19530; nhánh batch (src/scripts/prefilling.sh) và phần online
+  # chạy trên máy host nối vào localhost:19530. Cả ba dùng chung collection trong src/embedding_config.py.
   milvus:
     image: milvusdb/milvus:v3.0.0
     mem_limit: 1792m
@@ -142,7 +144,8 @@ services:
       - milvus-data:/var/lib/milvus
       - ./milvus.yaml:/milvus/configs/user.yaml:ro
     ports:
-      - "19530:19530"
+      # Chỉ mở cho chính máy host, không mở ra mạng ngoài.
+      - "127.0.0.1:19530:19530"
       - "9091:9091"
     depends_on:
       etcd:
