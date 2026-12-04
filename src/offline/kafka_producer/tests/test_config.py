@@ -9,17 +9,21 @@ from common.schemas import make_chunk_id
 
 @pytest.fixture
 def reload_config(monkeypatch):
+    """Đặt biến môi trường rồi nạp lại cấu hình. embedding_config được nạp lại trước vì config lấy giá trị từ nó."""
     def _reload(**env):
         for name, value in env.items():
             monkeypatch.setenv(name, value)
+        importlib.reload(embedding_config)
         return importlib.reload(config)
     yield _reload
     monkeypatch.undo()
+    importlib.reload(embedding_config)
     importlib.reload(config)
 
 
 def test_defaults(reload_config, monkeypatch):
-    for name in ["KAFKA_BOOTSTRAP", "DELTA_ROOT", "MILVUS_URI", "TOPIC_NEW", "CHUNK_WORDS", "SHARD_RANGE_SIZE"]:
+    for name in ["KAFKA_BOOTSTRAP", "DELTA_ROOT", "MILVUS_URI", "MILVUS_COLLECTION", "TOPIC_NEW", "CHUNK_WORDS",
+                 "SHARD_RANGE_SIZE"]:
         monkeypatch.delenv(name, raising=False)
     cfg = reload_config()
     assert cfg.KAFKA_BOOTSTRAP == "kafka:9092"
@@ -47,6 +51,19 @@ def test_env_override_and_derived_paths(reload_config):
     assert cfg.BRONZE_PATH == "s3a://other/bronze/articles"
     assert cfg.CHUNK_WORDS == 50
     assert cfg.TOPIC_NEW == "t_new"
+
+
+def test_collection_and_shard_size_change_for_every_part(reload_config):
+    """MILVUS_COLLECTION và SHARD_RANGE_SIZE đọc ở embedding_config, nên batch, streaming và online cùng đổi theo."""
+    cfg = reload_config(MILVUS_COLLECTION="wiki_chunks_test", SHARD_RANGE_SIZE="1000")
+    assert embedding_config.MILVUS_COLLECTION == cfg.MILVUS_COLLECTION == "wiki_chunks_test"
+    assert embedding_config.SHARD_RANGE_SIZE == cfg.SHARD_RANGE_SIZE == 1000
+    assert cfg.shard_id(2500) == 2
+
+
+def test_invalid_shared_integer_is_rejected(reload_config):
+    with pytest.raises(ValueError, match="SHARD_RANGE_SIZE"):
+        reload_config(SHARD_RANGE_SIZE="ten")
 
 
 def test_invalid_integer_is_rejected(reload_config):
