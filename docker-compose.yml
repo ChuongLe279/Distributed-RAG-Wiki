@@ -15,11 +15,19 @@ x-app-env: &app-env
   WIKI_CONTACT: ${WIKI_CONTACT:-}
   # Code của nhánh streaming nằm ở src/offline/kafka_producer; thêm src để import được code nhánh batch (offline.*).
   PYTHONPATH: /opt/app/src/offline/kafka_producer:/opt/app/src
+  # Số core Spark của từng job, số luồng embed và số chunk mỗi lô embed. src/scripts/autotune.py ghi các giá trị này
+  # vào .env theo CPU và RAM của Docker; không có .env thì dùng mặc định bên phải dấu :- (máy 4 core).
+  SILVER_CORES: ${SILVER_CORES:-2}
+  WORKERS_CORES: ${WORKERS_CORES:-1}
+  AGGREGATOR_CORES: ${AGGREGATOR_CORES:-1}
+  EMBED_THREADS: ${EMBED_THREADS:-2}
+  ENCODER_BATCH: ${ENCODER_BATCH:-8}
 
+# Mọi mem_limit đọc từ .env do src/scripts/autotune.py sinh ra; giá trị sau dấu :- dùng khi không có .env.
 services:
   kafka:
     image: apache/kafka:3.7.2
-    mem_limit: 768m
+    mem_limit: ${KAFKA_MEM_LIMIT:-768m}
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -51,7 +59,7 @@ services:
   # Tạo 3 topic, mỗi topic 3 partition, rồi thoát.
   kafka-init:
     image: apache/kafka:3.7.2
-    mem_limit: 384m
+    mem_limit: ${KAFKA_INIT_MEM_LIMIT:-384m}
     depends_on:
       kafka:
         condition: service_healthy
@@ -72,7 +80,7 @@ services:
     build:
       context: .
       dockerfile: docker/producer.Dockerfile
-    mem_limit: 512m
+    mem_limit: ${PRODUCER_MEM_LIMIT:-512m}
     environment:
       KAFKA_BOOTSTRAP: kafka:9092
       WIKI_CONTACT: ${WIKI_CONTACT:-}
@@ -89,7 +97,7 @@ services:
   minio:
     # Image MinIO chính thức đã bị gỡ khỏi Docker Hub; dùng bản build của Chainguard, ghim theo digest.
     image: cgr.dev/chainguard/minio@sha256:96b6cf3e14084d3427ec46de10c2873af61b945ad9272eec266cfc8df551cba5
-    mem_limit: 512m
+    mem_limit: ${MINIO_MEM_LIMIT:-512m}
     user: "0:0"
     environment:
       MINIO_ROOT_USER: minioadmin
@@ -103,7 +111,7 @@ services:
 
   minio-init:
     image: cgr.dev/chainguard/minio-client@sha256:2e433473835685d7daf6a266dbbf44fc9d5479b24cb351b7d170492f4fe971d4
-    mem_limit: 128m
+    mem_limit: ${MINIO_INIT_MEM_LIMIT:-128m}
     depends_on:
       - minio
     environment:
@@ -113,7 +121,7 @@ services:
 
   etcd:
     image: quay.io/coreos/etcd:v3.5.18
-    mem_limit: 256m
+    mem_limit: ${ETCD_MEM_LIMIT:-256m}
     environment:
       ETCD_AUTO_COMPACTION_MODE: revision
       ETCD_AUTO_COMPACTION_RETENTION: "1000"
@@ -134,8 +142,9 @@ services:
     image: milvusdb/milvus:v3.0.0
     # Chưa đo với dữ liệu thật: khi test (vài chục vector) Milvus chỉ dùng khoảng 0,2 GiB. RAM tăng theo số chunk đã nạp,
     # ước tính khoảng 8 KB mỗi chunk (vector 1024 chiều x 4 byte cùng đồ thị HNSW, content, BM25), cộng 0,2 GiB nền và
-    # phần tạm khi build index. Theo ước tính đó, 1792m đủ cho khoảng 130 nghìn chunk.
-    mem_limit: 1792m
+    # phần tạm khi build index. Theo ước tính đó, 1792m đủ cho khoảng 130 nghìn chunk. autotune.py cho Milvus phần RAM
+    # còn dư của Docker, tối đa 8 GiB.
+    mem_limit: ${MILVUS_MEM_LIMIT:-1792m}
     command: ["milvus", "run", "standalone"]
     security_opt:
       - seccomp:unconfined
@@ -164,7 +173,7 @@ services:
 
   spark-master:
     <<: *app-image
-    mem_limit: 384m
+    mem_limit: ${SPARK_MASTER_MEM_LIMIT:-384m}
     environment:
       <<: *app-env
       SPARK_DAEMON_MEMORY: 256m
@@ -177,11 +186,11 @@ services:
     # Đo khi ba job workers, Silver và aggregator cùng chạy (BGE-M3, ENCODER_BATCH=8). Với 6144m, docker stats báo 93%
     # và cgroup chạm giới hạn gần 300 nghìn lần, kernel phải thu hồi page cache liên tục. Khi nới giới hạn, đỉnh là
     # 5,6 GiB theo docker stats (bộ nhớ ẩn danh 5,2 GiB); 7680m là số đo cộng 30% rồi làm tròn lên.
-    mem_limit: 7680m
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:-7680m}
     environment:
       <<: *app-env
       SPARK_DAEMON_MEMORY: 256m
-    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "4", "--memory", "2500m"]
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "${SPARK_WORKER_CORES:-4}", "--memory", "${SPARK_WORKER_MEMORY:-2500m}"]
     depends_on:
       - spark-master
     volumes:
@@ -193,7 +202,7 @@ services:
     # Driver của cả ba job chạy ở đây. Đo khi ba job cùng chạy, aggregator chạy theo chu kỳ: đỉnh 3,7 GiB theo docker
     # stats (bộ nhớ ẩn danh 3,6 GiB), còn tăng chậm sau mỗi lượt aggregator. Với giới hạn cũ 2048m, kernel đã kill JVM
     # của một driver; 5120m là số đo cộng 30% rồi làm tròn lên.
-    mem_limit: 5120m
+    mem_limit: ${APP_MEM_LIMIT:-5120m}
     environment:
       <<: *app-env
     working_dir: /opt/app/src/offline/kafka_producer
