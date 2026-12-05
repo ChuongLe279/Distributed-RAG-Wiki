@@ -1,4 +1,7 @@
-"""Định dạng message Kafka mà producer gửi đi, và hàm kiểm tra message."""
+"""Định nghĩa cấu trúc dữ liệu dùng chung cho cả pipeline: message Kafka và bảng Delta.
+
+Schema của collection Milvus nằm ở src/embedding_config.py vì nhánh batch cũng ghi vào collection đó.
+"""
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +18,20 @@ KAFKA_MESSAGE_FIELDS: dict[str, type] = {
     "event_time": str,
     "source": str,
 }
+
+FULL_ARTICLE_COLUMNS = [
+    "article_id", "revision_id", "title", "clean_text", "n_words", "n_chunks",
+    "updated_at", "source", "shard_id",
+]
+CHUNK_COLUMNS = [
+    "chunk_id", "article_id", "revision_id", "chunk_idx", "title", "passage",
+    "n_words", "source", "shard_id",
+]
+
+
+def make_chunk_id(article_id: int, revision_id: int, chunk_idx: int) -> str:
+    """Tạo chunk_id dạng article_id:revision_id:chunk_idx; chạy lại vẫn ra cùng ID nên không sinh chunk trùng."""
+    return f"{int(article_id)}:{int(revision_id)}:{int(chunk_idx)}"
 
 
 def _is_int64(value: Any) -> bool:

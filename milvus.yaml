@@ -1,0 +1,9 @@
+# Ghi đè cấu hình mặc định của Milvus 3.0 (mount vào /milvus/configs/user.yaml).
+minio:
+  bucketName: milvus
+dataCoord:
+  segment:
+    maxSize: 1024          # MB
+  enableCompaction: true
+  compaction:
+    enableAutoCompaction: true

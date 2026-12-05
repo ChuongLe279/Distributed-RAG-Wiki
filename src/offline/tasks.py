@@ -1,10 +1,8 @@
 from __future__ import annotations
-from functools import lru_cache
-from typing import TYPE_CHECKING, Iterator
+from typing import Iterator
 import pandas as pd
-import numpy as np
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, concat_ws, udf, trim, posexplode, length
+from pyspark.sql.functions import col, concat_ws, floor, lit, udf, trim, posexplode, length
 from pyspark.sql.types import (
     StructType,
     StructField,
@@ -16,9 +14,18 @@ from pyspark.sql.types import (
 )
 from pyspark.sql import DataFrame
 from pathlib import Path
-
-if TYPE_CHECKING:
-    from sentence_transformers import SentenceTransformer
+# Model, collection và schema Milvus dùng chung với nhánh streaming và phần online.
+from embedding_config import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL,
+    MILVUS_COLLECTION,
+    MILVUS_FIELDS,
+    SHARD_RANGE_SIZE,
+    SOURCE_BATCH,
+    chunk_content,
+    embed_texts,
+    ensure_collection,
+)
 
 def create_article_dataframe(xml_data) -> DataFrame:
     """
@@ -99,7 +106,7 @@ def create_chunk_dataframe(articles: DataFrame, chunk_size: int) -> DataFrame:
         chunks = []
         for start in range(0, len(words), chunk_size):
             text = " ".join(words[start:start + chunk_size])
-            chunks.append(f"{title}\n\n{text}" if title else text)
+            chunks.append(chunk_content(title, text))
         return chunks
     
     return articles.select(
@@ -108,15 +115,9 @@ def create_chunk_dataframe(articles: DataFrame, chunk_size: int) -> DataFrame:
         posexplode(split_content(col("content"), col("title"))).alias("chunk_index", "content"),
     )
 
-            
-@lru_cache(maxsize=1)
-def get_embedding_model(model_name: str) -> SentenceTransformer:
-    from sentence_transformers import SentenceTransformer
-
-    return SentenceTransformer(model_name)
 
 
-def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> DataFrame:
+def embed_chunks(chunk: DataFrame, model_name: str = EMBEDDING_MODEL, batch_size: int = 32) -> DataFrame:
     """
     Gán thêm cột embedding cho từng chunk.
     Chunk dataframe sẽ có dạng này:
@@ -141,17 +142,12 @@ def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> Dat
             # Chuyển cột content thành list để encode theo batch
             texts = pdf["content"].fillna("").tolist()
 
-            # Encode toàn bộ batch trong pandas DataFrame
-            model = get_embedding_model(model_name)
-            embeddings = model.encode(
-                texts,
-                batch_size=batch_size,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+            # Encode toàn bộ batch trong pandas DataFrame, cùng cách embed với nhánh streaming
+            # (chuẩn hoá L2, cắt ở EMBEDDING_MAX_TOKENS token, model nạp một lần cho mỗi tiến trình).
+            embeddings = embed_texts(texts, batch_size=batch_size, model_name=model_name)
 
             # Gán kết quả vào cột mới (chuyển về list of floats cho Spark)
-            pdf["embedding"] = embeddings.astype(np.float32).tolist()
+            pdf["embedding"] = embeddings.tolist()
             encoded += len(pdf)
             if encoded >= next_report:
                 print(f"Chunks embedded in this partition: {encoded}", flush=True)
@@ -160,11 +156,12 @@ def embed_chunks(chunk: DataFrame, model_name: str, batch_size: int = 32) -> Dat
     
     return chunk.mapInPandas(embedding, schema=output_schema)
 
-def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chunks_v2", batch_size = 1000) -> int:
+def index_chunk(chunk: DataFrame, vector_store: str, collection_name = MILVUS_COLLECTION, batch_size = 1000) -> int:
     """
     Nhét toàn bộ cột embedding trong chunk dataframe vào vectorstore.
+    Collection dùng chung với nhánh streaming nên mỗi dòng ghi thêm shard_id và source = "batch".
     """
-    from pymilvus import MilvusClient, DataType
+    from pymilvus import MilvusClient
 
     if not vector_store:
         raise ValueError("vector_store must be a Milvus URI or database path.")
@@ -181,33 +178,14 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
     if vector is None or len(vector) == 0:
         raise ValueError("embedding must be a non-empty vector.")
     dimension = len(vector)
+    if dimension != EMBEDDING_DIM:
+        raise ValueError(f"Chunks have {dimension}-dim embeddings; the shared collection expects {EMBEDDING_DIM}.")
 
     print(f"[index_chunk] Connecting to Milvus to check collection {collection_name} (dim={dimension})...", flush=True)
     client = MilvusClient(uri=vector_store)
     try:
-        if not client.has_collection(collection_name=collection_name):
-            print(f"[index_chunk] Creating collection {collection_name}...", flush=True)
-            schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
-            schema.add_field(field_name="chunk_id", datatype=DataType.VARCHAR, max_length=64, is_primary=True)
-            schema.add_field(field_name="article_id", datatype=DataType.INT64)
-            schema.add_field(field_name="revision_id", datatype=DataType.INT64)
-            schema.add_field(field_name="chunk_index", datatype=DataType.INT64)
-            schema.add_field(field_name="content", datatype=DataType.VARCHAR, max_length=65535)
-            schema.add_field(field_name="embedding", datatype=DataType.FLOAT_VECTOR, dim=dimension)
-            index_params = client.prepare_index_params()
-            index_params.add_index(field_name="embedding", index_type="AUTOINDEX", metric_type="COSINE")
-            client.create_collection(
-                collection_name=collection_name, schema=schema, index_params=index_params,
-            )
-        else:
-            description = client.describe_collection(collection_name=collection_name)
-            fields = description["fields"] #type: ignore
-            primary = next((field for field in fields if field.get("is_primary")), {})
-            if description.get("auto_id") or primary.get("name") != "chunk_id" or primary.get("type") != DataType.VARCHAR: #type: ignore
-                raise ValueError(f"{collection_name} must use a manually assigned VARCHAR chunk_id primary key.")
-            embedding_field = next((field for field in fields if field["name"] == "embedding"), None)
-            if embedding_field is None or int(embedding_field.get("params", {}).get("dim", 0)) != dimension:
-                raise ValueError("Existing collection embedding dimension does not match the chunks.")
+        # Tạo collection theo schema chung nếu chưa có; đã có thì kiểm tra schema (khoá chính, các trường, số chiều).
+        ensure_collection(client, collection_name)
     finally:
         client.close()
 
@@ -238,7 +216,12 @@ def index_chunk(chunk: DataFrame, vector_store: str, collection_name = "wiki_chu
         print(f"Vectors written to Milvus from this partition: {inserted_in_partition}", flush=True)
         yield pd.DataFrame({"inserted_count": [inserted_in_partition]})
 
-    keyed_chunks = chunk.withColumn("chunk_id", concat_ws(":", "article_id", "revision_id", "chunk_index"))
+    keyed_chunks = (
+        chunk.withColumn("chunk_id", concat_ws(":", "article_id", "revision_id", "chunk_index"))
+        .withColumn("shard_id", floor(col("article_id") / SHARD_RANGE_SIZE).cast("int"))
+        .withColumn("source", lit(SOURCE_BATCH))
+        .select(*MILVUS_FIELDS)
+    )
     result_df = keyed_chunks.mapInPandas(insert_partition, schema=status_schema)
     print(f"[index_chunk] Writing partitions to {collection_name}...", flush=True)
     total_inserted = result_df.agg({"inserted_count": "sum"}).collect()[0][0]
@@ -280,5 +263,8 @@ def validate_chunk(chunk: DataFrame):
         raise ValueError("Duplicate (article_id, revision_id, chunk_index) key.")
 
 def create_delta_lake_table(dataframe: DataFrame, save_path: str) -> None:
-    Path(save_path).mkdir(parents=True, exist_ok=True)
+    # Chỉ tự tạo thư mục khi ghi ra đường dẫn local. Với URI như s3a://lakehouse/batch/articles, Path làm hỏng URI
+    # (thành "s3a:/lakehouse/...") và tạo thư mục rác "s3a:" ở thư mục hiện tại; Spark tự tạo đường dẫn khi ghi.
+    if "://" not in save_path:
+        Path(save_path).mkdir(parents=True, exist_ok=True)
     dataframe.write.format("delta").mode("overwrite").save(save_path)

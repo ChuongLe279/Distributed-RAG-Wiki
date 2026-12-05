@@ -2,8 +2,10 @@
 # Direct dependencies based on .venv311, with DiskANN's NumPy constraint.
 
 # Distributed processing
-pyspark==4.3.0
-delta-spark
+# No Delta release supports Spark 4.3 yet: delta-spark 4.4.1 requires pyspark<=4.2.0.
+# Keep these in sync with spark.jars.packages in docker/spark-defaults.conf.
+pyspark==4.2.0
+delta-spark==4.4.1
 
 # DataFrames and Parquet storage
 pandas==2.3.3
@@ -25,9 +27,12 @@ pytest==8.3.3
 # diskannpy 0.7.0 requires exactly NumPy 1.25.0.
 numpy==1.25.0
 sentence-transformers==6.2.0
+# Runs BGE-M3 under sentence-transformers for batch, streaming and online (src/embedding_config.py).
+transformers==5.25.0
 torch==2.15.0
 diskannpy==0.7.0
-pymilvus
+# Matches the Milvus 3.0.0 server in docker-compose.yml.
+pymilvus==3.0.4
 
 # Online hybrid retrieval and answer generation
 deltalake

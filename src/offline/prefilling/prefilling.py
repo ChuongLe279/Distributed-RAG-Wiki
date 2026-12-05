@@ -6,6 +6,7 @@ from pyspark.sql import DataFrame
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from offline import tasks
 from offline.common import CommonPipeline
+from embedding_config import EMBEDDING_MODEL
 
 
 class PrefillPipeline(CommonPipeline):
@@ -16,7 +17,7 @@ class PrefillPipeline(CommonPipeline):
         return tasks.create_article_dataframe(xml)
 
     @classmethod
-    def from_xml(cls, xml_path: str, model_name: str, *, embedding_batch_size: int = 32, **storage_options: str) -> "PrefillPipeline":
+    def from_xml(cls, xml_path: str, model_name: str = EMBEDDING_MODEL, *, embedding_batch_size: int = 32, **storage_options: str) -> "PrefillPipeline":
         """Tạo pipeline từ XML với cấu hình lưu trữ của CommonPipeline."""
         """Theo w3s thì cls: refer to class itself"""
         print(f"Create dataframe articles.")

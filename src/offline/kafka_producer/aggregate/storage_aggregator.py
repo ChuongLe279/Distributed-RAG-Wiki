@@ -1,0 +1,373 @@
+"""Aggregate: gộp nhánh batch và nhánh streaming vào Gold, rồi bảo trì Delta và Milvus.
+
+Delta: mỗi bài giữ revision mới nhất của hai nhánh, chỉ ghi những bài khác với Gold, sau đó OPTIMIZE và VACUUM.
+Milvus: nhánh batch và nhánh streaming ghi vào cùng một collection (src/embedding_config.py). Với bài có ở cả hai nhánh,
+aggregator xoá vector của revision cũ hơn revision được chọn vào Gold, rồi chạy compaction và in thống kê.
+
+Chỉ aggregator được ghi vào Gold.
+"""
+import argparse
+import json
+import logging
+import time
+from typing import Any
+
+from embedding_config import EMBEDDING_DIM, TITLE_SEPARATOR
+from common import config
+from common.deletes import delete_parquet_df, delete_vectors
+from common.milvus_store import count_entities, ensure_collection, get_client
+from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS
+from common.spark import get_spark
+from medallion.silver_pyspark import create_article_table, create_chunk_table, ensure_silver_tables
+
+log = logging.getLogger("aggregator")
+
+COMPACTION_POLL_SECONDS = 2
+COMPACTION_TIMEOUT_SECONDS = 300
+EXPORT_PAGE = 1000
+EXPORT_WRITE_ROWS = 20_000
+# Tên cột của CommonPipeline (src/offline/common.py) khác tên chuẩn của Gold.
+BATCH_ARTICLE_RENAMES = {"content": "clean_text"}
+BATCH_CHUNK_RENAMES = {"chunk_index": "chunk_idx", "content": "passage"}
+
+
+# Delta
+
+def _read_batch(spark: Any, path: str, renames: dict[str, str]) -> Any:
+    """Đọc một bảng batch, đổi tên cột về tên chuẩn (BATCH_COLUMN_MAP rồi ``renames``). Chưa có bảng thì trả None."""
+    from delta.tables import DeltaTable
+    from pyspark.sql import functions as F
+
+    if not path or not DeltaTable.isDeltaTable(spark, path):
+        return None
+    frame = spark.read.format("delta").load(path)
+    for mapping in (config.BATCH_COLUMN_MAP, renames):
+        for batch_name, standard_name in mapping.items():
+            if batch_name in frame.columns and standard_name not in frame.columns:
+                frame = frame.withColumnRenamed(batch_name, standard_name)
+    if "article_id" in frame.columns:
+        frame = (frame.withColumn("source", F.lit("batch"))
+                 .withColumn("shard_id", F.floor(F.col("article_id") / config.SHARD_RANGE_SIZE).cast("int")))
+    return frame
+
+
+def _check_batch_columns(articles: Any, chunks: Any) -> None:
+    """Báo lỗi nếu bảng batch thiếu cột mà _batch_to_gold không tự tính được."""
+    for frame, columns, derivable, path in (
+        (articles, FULL_ARTICLE_COLUMNS, {"n_words", "n_chunks", "updated_at"}, config.BATCH_ARTICLE_PATH),
+        (chunks, CHUNK_COLUMNS, {"chunk_id", "title", "n_words"}, config.BATCH_CHUNK_PATH),
+    ):
+        missing = [column for column in columns if column not in frame.columns and column not in derivable]
+        if missing:
+            raise ValueError(f"Bảng batch {path} thiếu cột {missing}; khai báo ánh xạ trong BATCH_COLUMN_MAP.")
+
+
+def _batch_to_gold(articles: Any, chunks: Any) -> tuple[Any, Any]:
+    """Đưa hai bảng batch về cột của Gold và tính các cột còn thiếu.
+
+    Passage của CommonPipeline có dạng "title\\n\\nnội dung", nên title được cắt khỏi đầu passage.
+    """
+    from pyspark.sql import functions as F
+
+    pair = ["article_id", "revision_id"]
+    if "title" not in chunks.columns:
+        has_title = F.col("passage").startswith(F.concat(F.col("title"), F.lit(TITLE_SEPARATOR)))
+        body_start = f"length(title) + {len(TITLE_SEPARATOR) + 1}"
+        chunks = (chunks.join(articles.select(*pair, "title"), pair, "left")
+                  .withColumn("passage", F.when(has_title, F.expr(f"substring(passage, {body_start})"))
+                              .otherwise(F.col("passage"))))
+    if "chunk_id" not in chunks.columns:
+        chunks = chunks.withColumn("chunk_id", F.concat_ws(":", "article_id", "revision_id", "chunk_idx"))
+    if "n_words" not in chunks.columns:
+        chunks = chunks.withColumn("n_words", F.size(F.split("passage", r"\s+")))
+    if "n_words" not in articles.columns:
+        articles = articles.withColumn("n_words", F.size(F.split("clean_text", r"\s+")))
+    if "n_chunks" not in articles.columns:
+        counts = chunks.groupBy(*pair).agg(F.count("*").cast("int").alias("n_chunks"))
+        articles = (articles.join(counts, pair, "left")
+                    .withColumn("n_chunks", F.coalesce(F.col("n_chunks"), F.lit(0))))
+    if "updated_at" not in articles.columns:
+        articles = articles.withColumn("updated_at", F.lit(None).cast("timestamp"))
+    return articles.select(*FULL_ARTICLE_COLUMNS), chunks.select(*CHUNK_COLUMNS)
+
+
+def aggregate_delta(spark: Any) -> dict[str, Any]:
+    """Gộp nhánh batch và nhánh streaming vào Gold.
+
+    Chỉ đọc đủ cột cho những bài cần ghi. Thứ tự ghi: thêm chunk mới, xoá chunk cũ, cập nhật bài sau cùng, nên lượt
+    chạy bị dừng giữa chừng sẽ được lượt sau làm lại.
+    """
+    from delta.tables import DeltaTable
+    from pyspark.sql import Window
+    from pyspark.sql import functions as F
+
+    ensure_silver_tables(spark)
+    create_article_table(spark, config.GOLD_ARTICLE_PATH)
+    create_chunk_table(spark, config.GOLD_CHUNK_PATH)
+
+    keys = ["article_id", "revision_id", "source"]
+    silver_articles = spark.read.format("delta").load(config.SILVER_ARTICLE_PATH)
+    batch_articles = _read_batch(spark, config.BATCH_ARTICLE_PATH, BATCH_ARTICLE_RENAMES)
+    batch_chunks = _read_batch(spark, config.BATCH_CHUNK_PATH, BATCH_CHUNK_RENAMES)
+    has_batch = batch_articles is not None and batch_chunks is not None
+    candidates = silver_articles.select(*keys)
+    if has_batch:
+        _check_batch_columns(batch_articles, batch_chunks)
+        candidates = candidates.unionByName(batch_articles.select(*keys))
+
+    # Mỗi bài chọn revision lớn nhất; cùng revision thì lấy bản streaming.
+    newest = Window.partitionBy("article_id").orderBy(
+        F.col("revision_id").desc(), F.when(F.col("source") == "stream", 0).otherwise(1),
+    )
+    # Bỏ bài mà nhánh streaming đã đánh dấu redirect, định hướng hoặc rỗng ở cùng revision trở lên.
+    # Cộng 1 để bước xoá gỡ được cả bản batch cùng revision (nhánh batch không lọc trang định hướng).
+    tombstones = (spark.read.format("delta").load(config.SILVER_STATE_PATH)
+                  .where(F.col("kind") != "ok")
+                  .select("article_id", (F.col("revision_id") + 1).alias("keep_revision")))
+    winners = (
+        candidates.withColumn("_rank", F.row_number().over(newest)).where("_rank = 1").drop("_rank")
+        .join(tombstones, "article_id", "left")
+        .where(F.col("keep_revision").isNull() | (F.col("revision_id") >= F.col("keep_revision")))
+        .drop("keep_revision")
+        .persist()
+    )
+    # Bài cần ghi: chưa có trong Gold, revision mới hơn, hoặc cùng revision nhưng đổi nhánh.
+    gold = (spark.read.format("delta").load(config.GOLD_ARTICLE_PATH)
+            .select("article_id", F.col("revision_id").alias("gold_revision"), F.col("source").alias("gold_source")))
+    changed = (
+        winners.join(gold, "article_id", "left")
+        .where(F.col("gold_revision").isNull() | (F.col("revision_id") > F.col("gold_revision"))
+               | ((F.col("revision_id") == F.col("gold_revision")) & (F.col("source") != F.col("gold_source"))))
+        .select(*keys)
+        .persist()
+    )
+    try:
+        if changed.count():
+            articles = silver_articles.select(*FULL_ARTICLE_COLUMNS).join(changed, keys, "left_semi")
+            chunks = (spark.read.format("delta").load(config.SILVER_CHUNK_PATH)
+                      .select(*CHUNK_COLUMNS).join(changed, keys, "left_semi"))
+            batch_keys = changed.where(F.col("source") == "batch").select("article_id", "revision_id")
+            if has_batch and not batch_keys.isEmpty():
+                pair = ["article_id", "revision_id"]
+                batch_gold_articles, batch_gold_chunks = _batch_to_gold(
+                    batch_articles.join(batch_keys, pair, "left_semi").dropDuplicates(pair),
+                    batch_chunks.join(batch_keys, pair, "left_semi"),
+                )
+                articles = articles.unionByName(batch_gold_articles)
+                chunks = chunks.unionByName(batch_gold_chunks)
+            # 1. Thêm chunk mới; chunk cùng chunk_id của nhánh kia thì ghi đè.
+            (DeltaTable.forPath(spark, config.GOLD_CHUNK_PATH).alias("t")
+             .merge(chunks.alias("s"), "t.chunk_id = s.chunk_id")
+             .whenMatchedUpdateAll(condition="t.source <> s.source")
+             .whenNotMatchedInsertAll().execute())
+            # 2. Xoá chunk của revision cũ và của nhánh kia ở cùng revision.
+            (DeltaTable.forPath(spark, config.GOLD_CHUNK_PATH).alias("t")
+             .merge(changed.alias("s"), "t.article_id = s.article_id")
+             .whenMatchedDelete(condition="t.revision_id < s.revision_id"
+                                          " OR (t.revision_id = s.revision_id AND t.source <> s.source)")
+             .execute())
+            # 3. Cập nhật bài sau cùng, đánh dấu bài đã xong.
+            (DeltaTable.forPath(spark, config.GOLD_ARTICLE_PATH).alias("t")
+             .merge(articles.alias("s"), "t.article_id = s.article_id")
+             .whenMatchedUpdateAll(condition="s.revision_id > t.revision_id"
+                                             " OR (s.revision_id = t.revision_id AND s.source <> t.source)")
+             .whenNotMatchedInsertAll().execute())
+        # 4. Xoá khỏi Gold các bài đã thành redirect, trang định hướng hoặc rỗng.
+        delete_parquet_df(spark, tombstones, [config.GOLD_CHUNK_PATH])
+        (DeltaTable.forPath(spark, config.GOLD_ARTICLE_PATH).alias("t")
+         .merge(tombstones.alias("s"), "t.article_id = s.article_id AND t.revision_id < s.keep_revision")
+         .whenMatchedDelete().execute())
+        # 5. Milvus: bài có ở cả hai nhánh chỉ giữ vector từ revision được chọn trở lên. Job Silver không biết revision
+        #    của batch, còn batch có thể ghi bản cũ sau khi Silver đã ghi bản mới. Bài streaming đã đánh dấu redirect,
+        #    định hướng hoặc rỗng thì mất cả vector batch cùng revision, như ở bước 4.
+        if has_batch:
+            batch_ids = batch_articles.select("article_id").distinct()
+            stale = (
+                winners.join(silver_articles.select("article_id"), "article_id", "left_semi")
+                .join(batch_ids, "article_id", "left_semi")
+                .select("article_id", F.col("revision_id").alias("keep_revision"))
+                .unionByName(tombstones.join(batch_ids, "article_id", "left_semi"))
+            )
+            pairs = [(row.article_id, row.keep_revision) for row in stale.collect()]
+            if pairs:
+                # aggregate_delta chạy trước maintain_milvus, nên collection có thể chưa có (đã xoá để tạo lại) hoặc
+                # chưa nạp; ensure_collection tạo hoặc kiểm tra rồi nạp nó trước khi xoá theo điều kiện.
+                client = get_client()
+                delete_vectors(client, pairs, ensure_collection(client))
+    finally:
+        changed.unpersist()
+        winners.unpersist()
+    return gold_stats(spark)
+
+
+def gold_stats(spark: Any) -> dict[str, Any]:
+    """Đếm số dòng của hai bảng Gold, chia theo nguồn (batch hoặc stream)."""
+    def by_source(path: str) -> dict[str, int]:
+        rows = spark.read.format("delta").load(path).groupBy("source").count().collect()
+        return {row["source"]: row["count"] for row in rows}
+
+    return {
+        "gold_full_article_by_source": by_source(config.GOLD_ARTICLE_PATH),
+        "gold_chunks_by_source": by_source(config.GOLD_CHUNK_PATH),
+    }
+
+
+def maintain_delta(spark: Any, retention_hours: int | None = None) -> None:
+    """OPTIMIZE (gom file nhỏ, sắp theo article_id) rồi VACUUM hai bảng Gold."""
+    from delta.tables import DeltaTable
+
+    retention_hours = config.VACUUM_RETENTION_HOURS if retention_hours is None else retention_hours
+    if retention_hours < 168:
+        # Delta chặn VACUUM file mới hơn 7 ngày; chỉ tắt kiểm tra khi retention_hours nhỏ hơn mức đó.
+        spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    # Ghi các lần VACUUM vào lịch sử bảng.
+    spark.conf.set("spark.databricks.delta.vacuum.logging.enabled", "true")
+    for path in (config.GOLD_ARTICLE_PATH, config.GOLD_CHUNK_PATH):
+        table = DeltaTable.forPath(spark, path)
+        table.optimize().executeZOrderBy("article_id")
+        table.vacuum(retention_hours)
+
+
+# Milvus
+
+def maintain_milvus(client: Any, flush: bool = False) -> dict[str, Any]:
+    """Chạy compaction cho collection, chờ xong và trả về trạng thái."""
+    collection = ensure_collection(client)
+    if flush:
+        client.flush(collection)
+    job_id = client.compact(collection)
+    state = "Completed"
+    deadline = time.monotonic() + COMPACTION_TIMEOUT_SECONDS
+    while job_id not in (None, -1) and time.monotonic() < deadline:
+        state = str(client.get_compaction_state(job_id))
+        if state == "Completed":
+            break
+        time.sleep(COMPACTION_POLL_SECONDS)
+    log.info("Milvus compaction job %s: %s", job_id, state)
+    return {"compaction_job": job_id, "compaction_state": state}
+
+
+def milvus_stats(client: Any) -> dict[str, Any]:
+    """Thống kê collection: số dòng, danh sách segment và dung lượng bộ nhớ đang dùng."""
+    collection = ensure_collection(client)
+    persistent = client.list_persistent_segments(collection)
+    loaded = client.list_loaded_segments(collection)
+    return {
+        "entities": count_entities(client, name=collection),
+        "row_count_with_deleted": int(client.get_collection_stats(collection)["row_count"]),
+        "persistent_segments": [
+            {"segment_id": int(info.segment_id), "num_rows": int(info.num_rows), "state": info.state_name}
+            for info in persistent
+        ],
+        "loaded_segments": len(loaded),
+        "loaded_mem_size_bytes": int(sum(info.mem_size for info in loaded)),
+    }
+
+
+# sharding
+
+def export_shard(shard_id: int, out_path: str, spark: Any | None = None, client: Any | None = None) -> dict[str, int]:
+    """Xuất một shard ra Parquet để nạp vào các node phân tán.
+
+    Ghi full_article và chunks (từ Gold), vectors (từ collection Milvus dùng chung: vector của nhánh streaming, và của
+    nhánh batch nếu batch đã ghi vào collection này) dưới ``out_path``.
+    """
+    import numpy as np
+    import pandas as pd
+    from pyspark.sql import functions as F
+
+    spark = spark or get_spark("export-shard")
+    client = client or get_client()
+    shard_id = int(shard_id)
+    out_path = out_path.rstrip("/")
+    articles = spark.read.format("delta").load(config.GOLD_ARTICLE_PATH).where(F.col("shard_id") == shard_id)
+    chunks = spark.read.format("delta").load(config.GOLD_CHUNK_PATH).where(F.col("shard_id") == shard_id)
+    articles.write.mode("overwrite").parquet(f"{out_path}/full_article")
+    chunks.write.mode("overwrite").parquet(f"{out_path}/chunks")
+
+    schema = "chunk_id string, article_id long, revision_id long, shard_id int, embedding array<float>"
+    spark.createDataFrame([], schema).write.mode("overwrite").parquet(f"{out_path}/vectors")
+    iterator = client.query_iterator(
+        collection_name=ensure_collection(client), batch_size=EXPORT_PAGE, filter=f"shard_id == {shard_id}",
+        output_fields=["chunk_id", "article_id", "revision_id", "shard_id", "embedding"],
+        consistency_level="Strong",
+    )
+    # Gom nhiều trang rồi mới ghi, để không phải chạy một job Spark cho mỗi trang. Vector để dạng numpy, chuyển sang
+    # Spark qua Arrow cho đỡ tốn RAM.
+    arrow = "spark.sql.execution.arrow.pyspark.enabled"
+    arrow_before = spark.conf.get(arrow, "false")
+    spark.conf.set(arrow, "true")
+
+    def write(rows: list[tuple]) -> None:
+        assert all(len(row[4]) == EMBEDDING_DIM for row in rows)
+        frame = pd.DataFrame(rows, columns=["chunk_id", "article_id", "revision_id", "shard_id", "embedding"])
+        spark.createDataFrame(frame, schema).write.mode("append").parquet(f"{out_path}/vectors")
+
+    rows: list[tuple] = []
+    vectors = 0
+    try:
+        while True:
+            page = iterator.next()
+            if not page:
+                break
+            rows.extend((row["chunk_id"], int(row["article_id"]), int(row["revision_id"]), int(row["shard_id"]),
+                         np.asarray(row["embedding"], dtype=np.float32)) for row in page)
+            if len(rows) >= EXPORT_WRITE_ROWS:
+                write(rows)
+                vectors += len(rows)
+                rows = []
+        if rows:
+            write(rows)
+            vectors += len(rows)
+    finally:
+        iterator.close()
+        spark.conf.set(arrow, arrow_before)
+    return {"shard_id": shard_id, "articles": articles.count(), "chunks": chunks.count(), "vectors": vectors}
+
+
+# vòng chạy
+
+def run_once(spark: Any, client: Any, flush: bool = False, retention_hours: int | None = None,
+             maintain: bool = True) -> dict[str, Any]:
+    """Chạy một lượt: gộp vào Gold, bảo trì Delta, bảo trì Milvus. Trả về thống kê."""
+    report: dict[str, Any] = aggregate_delta(spark)
+    if maintain:
+        maintain_delta(spark, retention_hours)
+    report["milvus"] = {**maintain_milvus(client, flush=flush), **milvus_stats(client)}
+    log.info("Thống kê: %s", json.dumps(report, ensure_ascii=False))
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Aggregate batch + streaming vào Gold, bảo trì Delta và Milvus.")
+    parser.add_argument("--once", action="store_true", help="Chạy một lượt rồi thoát.")
+    parser.add_argument("--interval-minutes", type=float, default=10.0)
+    parser.add_argument("--flush", action="store_true", help="Gọi flush() Milvus trước khi compact (đợt nạp lớn, test).")
+    parser.add_argument("--vacuum-retention-hours", type=int, help="Mặc định lấy VACUUM_RETENTION_HOURS (168).")
+    parser.add_argument("--export-shard", type=int, help="Chỉ xuất một shard ra Parquet rồi thoát.")
+    parser.add_argument("--out", help="Thư mục đích cho --export-shard, ví dụ s3a://lakehouse/export/shard_0.")
+    args = parser.parse_args()
+    if args.export_shard is not None and not args.out:
+        parser.error("--export-shard cần --out.")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    spark = get_spark("storage-aggregator", cores=config.AGGREGATOR_CORES)
+    spark.sparkContext.setLogLevel("WARN")
+    client = get_client()
+    try:
+        if args.export_shard is not None:
+            print(json.dumps(export_shard(args.export_shard, args.out, spark, client), ensure_ascii=False))
+            return
+        while True:
+            report = run_once(spark, client, flush=args.flush, retention_hours=args.vacuum_retention_hours)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if args.once:
+                return
+            time.sleep(args.interval_minutes * 60)
+    except KeyboardInterrupt:
+        log.info("Dừng theo yêu cầu.")
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
