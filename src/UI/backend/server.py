@@ -11,11 +11,15 @@ from deltalake import DeltaTable
 UI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(UI.parent))
 from online.retrieval import OnlineRetrieval
+sys.path.append(str(UI.parent / "offline" / "kafka_producer"))
+import new_article
 
 ASSETS = {
-    "/": ("page/user.html", "text/html"),
-    "/user.html": ("page/user.html", "text/html"),
-    "/dashboard.html": ("page/dashboard.html", "text/html"),
+    "/prefilling/user.html": ("page/prefilling/user.html", "text/html"),
+    "/prefilling/dashboard.html": ("page/prefilling/dashboard.html", "text/html"),
+    "/new/index.html": ("page/new/index.html", "text/html"),
+    "/update/index.html": ("page/update/index.html", "text/html"),
+    "/frontend/js/new.js": ("frontend/js/new.js", "text/javascript"),
     "/frontend/js/dashboard.js": ("frontend/js/dashboard.js", "text/javascript"),
     "/style.css": ("frontend/css/style.css", "text/css"),
     "/app.js": ("frontend/js/app.js", "text/javascript"),
@@ -24,6 +28,7 @@ ASSETS = {
 }
 
 PREVIEW_ORIGINS = {"http://localhost:3000", "http://127.0.0.1:3000"}
+API_PATHS = {"/ask", "/new/receive", "/new/ask"}
 
 
 class QuestionHandler(BaseHTTPRequestHandler):
@@ -32,13 +37,13 @@ class QuestionHandler(BaseHTTPRequestHandler):
 
     def end_headers(self):
         origin = self.headers.get("Origin")
-        if self.path in ("/ask", "/stats") and origin in PREVIEW_ORIGINS:
+        if self.path in API_PATHS | {"/stats"} and origin in PREVIEW_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         super().end_headers()
 
     def do_OPTIONS(self):
-        if self.path != "/ask" or self.headers.get("Origin") not in PREVIEW_ORIGINS:
+        if self.path not in API_PATHS or self.headers.get("Origin") not in PREVIEW_ORIGINS:
             self.send_error(403)
             return
         self.send_response(204)
@@ -57,6 +62,14 @@ class QuestionHandler(BaseHTTPRequestHandler):
         self.reply(status, "application/json", json.dumps(payload, ensure_ascii=False).encode())
 
     def do_GET(self):
+        redirects = {"/": "/prefilling/user.html", "/user.html": "/prefilling/user.html",
+                     "/dashboard.html": "/prefilling/dashboard.html", "/new/": "/new/index.html",
+                     "/update/": "/update/index.html"}
+        if self.path in redirects:
+            self.send_response(302)
+            self.send_header("Location", redirects[self.path])
+            self.end_headers()
+            return
         if self.path == "/stats":
             delta_dir = Path(self.retrieval.parquet).parent
             try:
@@ -76,7 +89,7 @@ class QuestionHandler(BaseHTTPRequestHandler):
         self.reply(200, content_type, (UI / path).read_bytes())
 
     def do_POST(self):
-        if self.path != "/ask":
+        if self.path not in API_PATHS:
             self.send_error(404)
             return
         if self.headers.get_content_type() != "application/json":
@@ -88,14 +101,31 @@ class QuestionHandler(BaseHTTPRequestHandler):
                 raise ValueError
             payload = json.loads(self.rfile.read(size))
             question = payload.get("question") if isinstance(payload, dict) else None
-            if not isinstance(question, str) or not 0 < len(question.strip()) <= 4000:
+            if self.path != "/new/receive" and (not isinstance(question, str) or not 0 < len(question.strip()) <= 4000):
+                raise ValueError
+            if self.path == "/new/ask" and any(type(payload.get(k)) is not int or not 0 < payload[k] < 2**63
+                                               for k in ("article_id", "revision_id")):
                 raise ValueError
         except ValueError:
             self.json_reply(400, {"error": "Vui lòng nhập câu hỏi từ 1 đến 4000 ký tự."})
             return
         try:
-            with self.model_lock:
-                result = self.retrieval.answer_with_sources(question.strip())
+            if self.path == "/new/receive":
+                options = payload if isinstance(payload, dict) else {}
+                event_type = "UPDATED" if options.get("event_type") == "UPDATED" else "NEW"
+                msg, clean, skipped = new_article.receive(retained=options.get("retained") is True, event_type=event_type)
+                if msg is None:
+                    self.json_reply(200, {"waiting": True, "skipped": skipped})
+                    return
+                with self.model_lock:
+                    count = new_article.index_article(self.retrieval.vector_store, msg, clean)
+                result = {**msg, "chunks": count, "skipped": skipped}
+            else:
+                with self.model_lock:
+                    if self.path == "/new/ask":
+                        result = new_article.ask(self.retrieval, question.strip(), payload["article_id"], payload["revision_id"])
+                    else:
+                        result = self.retrieval.answer_with_sources(question.strip())
         except Exception as exc:
             logging.exception("Retrieval failed")
             detail = str(exc)

@@ -74,8 +74,32 @@ nav a[aria-current], nav a:hover { background: #e4eee5; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 1.5rem; }
 .metrics div { border-top: 1px solid var(--line); padding-top: 1rem; }
 .metrics dd { margin: 0; font-size: 3rem; font-weight: 600; color: var(--accent); }
-#sources { padding-left: 1.5rem; margin-bottom: 2rem; }
-#sources li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.question-page main { width: min(52rem, calc(100% - 2.5rem)); }
+.retrieval { margin-top: 2rem; }
+.retrieval-panel {
+  margin-bottom: .75rem;
+  padding: .8rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  background: white;
+}
+.retrieval-panel > summary { font-size: 1.08rem; }
+.count {
+  display: inline-block;
+  min-width: 1.75rem;
+  margin-left: .4rem;
+  padding: 0 .4rem;
+  border-radius: 1rem;
+  background: #e4eee5;
+  color: var(--accent);
+  text-align: center;
+  font-size: .85rem;
+}
+.panel-note, .chunk-meta { color: #465b4e; font-size: .9rem; }
+.panel-note { margin: .45rem 0; }
+.chunk-list { margin: .45rem 0 0; padding-left: 1.5rem; }
+.chunk-list li { padding: .55rem 0; border-top: 1px solid var(--line); }
+summary .chunk-meta { display: inline-block; margin-left: .65rem; font-weight: 400; }
 summary { cursor: pointer; font-weight: 600; }
 blockquote { margin: .6rem 0; border-left: 2px solid var(--line); padding-left: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 details a { color: var(--accent); }

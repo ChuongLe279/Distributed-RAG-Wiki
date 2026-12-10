@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bản cập nhật từ Kafka</title>
+  <link rel="stylesheet" href="../../frontend/css/style.css">
+  <script defer src="../../frontend/js/new.js"></script>
+</head>
+<body class="question-page" data-event-type="UPDATED">
+  <header class="masthead"><span class="book" aria-hidden="true"></span><span>Hỏi đáp Wikipedia</span>
+    <nav aria-label="Điều hướng"><a href="../prefilling/user.html">Hỏi đáp</a><a href="../prefilling/dashboard.html">Dashboard</a><a href="../new/index.html">Bài mới</a><a href="index.html" aria-current="page">Cập nhật</a></nav>
+  </header>
+  <main>
+    <h1 class="dashboard-title">Bản cập nhật từ Kafka</h1>
+    <p>Nhận bản sửa đổi tiếp theo từ topic <code>updated_article</code> khi producer live đang chạy.</p>
+    <button id="receive">Chờ bản cập nhật</button>
+    <p id="status" role="status"></p>
+    <section id="article" hidden class="retrieval-panel">
+      <h2 id="title"></h2><p id="metadata"></p>
+      <details><summary>Nội dung gốc từ Kafka</summary><blockquote id="content"></blockquote></details>
+    </section>
+    <form id="ask" hidden>
+      <h2><label for="question">Hỏi về phiên bản vừa nhận</label></h2>
+      <textarea id="question" required maxlength="4000" rows="2"></textarea>
+      <div class="actions"><button>Gửi câu hỏi</button></div>
+    </form>
+    <section id="result" hidden><h2>Câu trả lời</h2><p id="answer"></p>
+      <details class="retrieval-panel"><summary>Chunk truy xuất từ Milvus</summary><div id="sources"></div></details>
+    </section>
+  </main>
+</body></html>

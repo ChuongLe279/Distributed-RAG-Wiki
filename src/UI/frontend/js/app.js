@@ -7,6 +7,53 @@ const askUrl = ["http://localhost:3000", "http://127.0.0.1:3000"].includes(locat
   ? "http://127.0.0.1:8000/ask"
   : "/ask";
 
+function renderList(id, countId, entries, buildItem, emptyMessage) {
+  document.querySelector(countId).textContent = entries.length;
+  const list = document.querySelector(id);
+  list.replaceChildren(...entries.map(buildItem));
+  if (!entries.length) {
+    const item = document.createElement("li");
+    item.textContent = emptyMessage;
+    list.append(item);
+  }
+}
+
+function chunkItem(chunk, selected = false) {
+  const item = document.createElement("li");
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = `Bài ${chunk.article_id} · Chunk ${chunk.chunk_index}`;
+  const origin = document.createElement("span");
+  origin.className = "chunk-meta";
+  origin.textContent = chunk.methods.join(" / ");
+  summary.append(origin);
+  details.append(summary);
+  if (selected) {
+    const date = chunk.created_at
+      ? new Date(chunk.created_at).toLocaleDateString("vi-VN", {timeZone: "UTC"})
+      : "Chưa có trong Delta";
+    const creation = document.createElement("p");
+    creation.className = "chunk-meta";
+    creation.textContent = `Ngày tạo: ${date}`;
+    details.append(creation);
+  }
+  const revision = document.createElement("p");
+  revision.className = "chunk-meta";
+  revision.textContent = `Phiên bản ${chunk.revision_id}`;
+  details.append(revision);
+  const excerpt = document.createElement("blockquote");
+  excerpt.textContent = chunk.excerpt;
+  details.append(excerpt);
+  if (chunk.first_revision_id) {
+    const link = document.createElement("a");
+    link.href = `https://en.wikipedia.org/w/index.php?oldid=${chunk.first_revision_id}`;
+    link.textContent = "Xem bản sửa đổi đầu tiên";
+    details.append(link);
+  }
+  item.append(details);
+  return item;
+}
+
 question.addEventListener("keydown", (event) => {
   if (event.ctrlKey && event.key === "Enter" && !event.isComposing && !button.disabled) {
     event.preventDefault();
@@ -35,31 +82,15 @@ form.addEventListener("submit", async (event) => {
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error);
-    const sources = document.querySelector("#sources");
-    sources.replaceChildren();
-    for (const source of data.sources) {
+    renderList("#expanded-queries", "#query-count", data.expanded_queries ?? [], (query) => {
       const item = document.createElement("li");
-      const details = document.createElement("details");
-      const summary = document.createElement("summary");
-      const date = source.created_at
-        ? new Date(source.created_at).toLocaleDateString("vi-VN", {timeZone: "UTC"})
-        : "Chưa có trong Delta";
-      summary.textContent = `Article ID ${source.article_id} · Ngày tạo: ${date}`;
-      const origin = document.createElement("p");
-      origin.textContent = `${source.methods.join(" + ")} · Chunk ${source.chunk_id}`;
-      const excerpt = document.createElement("blockquote");
-      excerpt.textContent = source.excerpt;
-      details.append(summary, origin, excerpt);
-      if (source.first_revision_id) {
-        const link = document.createElement("a");
-        link.href = `https://en.wikipedia.org/w/index.php?oldid=${source.first_revision_id}`;
-        link.textContent = "Xem bản sửa đổi đầu tiên";
-        details.append(link);
-      }
-      item.append(details);
-      sources.append(item);
-    }
-    document.querySelector("#evidence").hidden = !data.sources.length;
+      item.textContent = query;
+      return item;
+    }, "Không có câu hỏi mở rộng.");
+    renderList("#candidates", "#candidate-count", data.candidates ?? [],
+      (chunk) => chunkItem(chunk), "Không tìm được chunk phù hợp.");
+    renderList("#sources", "#source-count", data.sources,
+      (chunk) => chunkItem(chunk, true), "Không có chunk được chọn.");
     document.querySelector("#answer").textContent = data.answer;
     result.hidden = false;
     statusLine.textContent = "Đã có câu trả lời.";

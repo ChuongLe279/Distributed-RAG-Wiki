@@ -10,7 +10,7 @@ from common import config
 from common.milvus_store import count_entities, get_client
 from common.schemas import CHUNK_COLUMNS, FULL_ARTICLE_COLUMNS, make_chunk_id
 from common.wikitext import clean_wikitext, split_chunks
-from medallion import silver_pyspark_dpr as silver
+from medallion import silver_pyspark as silver
 from producer import wiki_kafka_producer as wp
 from workers import article_workers as aw
 

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hỏi đáp Wikipedia</title>
+  <link rel="stylesheet" href="../../frontend/css/style.css">
+  <script defer src="../../frontend/js/app.js"></script>
+</head>
+<body class="question-page">
+  <header class="masthead">
+    <span class="book" aria-hidden="true"></span>
+    <h1>Hỏi đáp Wikipedia</h1>
+    <nav aria-label="Điều hướng">
+      <a href="user.html" aria-current="page">Hỏi đáp</a>
+      <a href="dashboard.html">Dashboard</a>
+      <a href="../new/index.html">Bài mới</a>
+      <a href="../update/index.html">Cập nhật</a>
+    </nav>
+  </header>
+  <main>
+    <form id="search">
+      <textarea id="question" aria-label="Câu hỏi của bạn" rows="4" maxlength="4000" required></textarea>
+      <div class="actions">
+        <button type="submit">Gửi câu hỏi</button>
+      </div>
+    </form>
+    <p id="status" role="status"></p>
+    <section id="result" hidden>
+      <h2>Câu trả lời của Gemini</h2>
+      <p id="answer"></p>
+      <section class="retrieval" aria-labelledby="retrieval-title">
+        <h2 id="retrieval-title">Quá trình truy xuất</h2>
+        <details class="retrieval-panel">
+          <summary>Câu hỏi mở rộng <span class="count" id="query-count"></span></summary>
+          <ol id="expanded-queries"></ol>
+        </details>
+        <details class="retrieval-panel">
+          <summary>Chunk tìm được <span class="count" id="candidate-count"></span></summary>
+          <p class="panel-note">Kết quả từ TF-IDF và Milvus trước khi gộp thứ hạng. Mỗi chunk được liệt kê một lần.</p>
+          <ul id="candidates" class="chunk-list"></ul>
+        </details>
+        <details class="retrieval-panel" open>
+          <summary>Chunk được chọn <span class="count" id="source-count"></span></summary>
+          <p class="panel-note">Các chunk đứng đầu sau khi gộp thứ hạng bằng RRF, theo thứ tự gửi cho Gemini.</p>
+          <ol id="sources" class="chunk-list"></ol>
+        </details>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

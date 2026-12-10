@@ -32,14 +32,14 @@ def chunk_document(row: dict) -> Document:
 @dataclass
 class OnlineRetrieval:
     fusion_template: str = (
-        "Generate five alternative search questions for retrieving Wikipedia excerpts. "
+        "Generate three alternative search questions for retrieving Wikipedia excerpts. "
         "Use the language of the original question. Return only the questions, "
         "one per line, without numbering or bullets. "
         "Original question: {question}"
     )
     answer_template: str = (
         "Answer the question in one or two simple paragraph, using only the information below. "
-        "If the information is not enough, say you don't know.\n\n"
+        "It is important to say you don't know if the information is not enough.\n\n"
         "Question: {question}\n\nContext:\n{context}"
     )
     client: MilvusClient | None = None
@@ -62,10 +62,10 @@ class OnlineRetrieval:
                 if query and query.casefold() not in seen:
                     queries.append(query)
                     seen.add(query.casefold())
-                    if len(queries) == 6:
+                    if len(queries) == 4:
                         return queries
             prompt += "\nAvoid repeating these questions:\n" + "\n".join(queries)
-        raise RuntimeError("Gemini returned fewer than five distinct alternative questions.")
+        raise RuntimeError("Gemini returned fewer than three distinct alternative questions.")
 
     def lexical_search(self, expanded_queries: list[str]) -> list[list[Document]]:
         if not expanded_queries:
@@ -135,16 +135,25 @@ class OnlineRetrieval:
             print(f"Câu hỏi gốc\n{question}", flush=True)
         queries = self.query_expansion(question)
         if verbose:
-            print("\n5 câu hỏi mở rộng")
+            print(f"\n{len(queries) - 1} câu hỏi mở rộng")
             for number, query in enumerate(queries[1:], start=1):
                 print(f"{number}. {query}", flush=True)
         lexical = self.lexical_search(queries)
         semantic = self.semantic_search(queries)
+        candidates = {}
+        for method, rankings in (("Delta · TF-IDF", lexical), ("Milvus · BGE", semantic)):
+            for hits in rankings:
+                for doc in hits:
+                    chunk_id = doc.metadata["chunk_id"]
+                    candidate = candidates.setdefault(chunk_id, {
+                        **doc.metadata, "methods": [], "excerpt": doc.page_content,
+                    })
+                    if method not in candidate["methods"]:
+                        candidate["methods"].append(method)
+        result = {"expanded_queries": queries[1:], "candidates": list(candidates.values()), "sources": []}
         ranked = self.reciprocal_rank_fusion(lexical + semantic)[:self.top_k]
         if not ranked:
-            return {"answer": "No matching Wikipedia excerpts were found.", "sources": []}
-        lexical_ids = {doc.metadata["chunk_id"] for hits in lexical for doc in hits}
-        semantic_ids = {doc.metadata["chunk_id"] for hits in semantic for doc in hits}
+            return {**result, "answer": "No matching Wikipedia excerpts were found."}
         dates_path = str(Path(self.parquet).with_name("article_creation"))
         dates = {}
         if DeltaTable.is_deltatable(dates_path):
@@ -155,14 +164,10 @@ class OnlineRetrieval:
         for doc, _ in ranked:
             meta = doc.metadata
             first = dates.get(meta["article_id"], {})
-            methods = []
-            if meta["chunk_id"] in lexical_ids:
-                methods.append("Delta · TF-IDF")
-            if meta["chunk_id"] in semantic_ids:
-                methods.append("Milvus · BGE")
             sources.append({**meta, "created_at": first.get("created_at"),
                             "first_revision_id": first.get("first_revision_id"),
-                            "methods": methods, "excerpt": doc.page_content})
+                            "methods": candidates[meta["chunk_id"]]["methods"],
+                            "excerpt": doc.page_content})
         context = "\n\n".join(
             f"[{doc.metadata['chunk_id']}] {doc.page_content}" for doc, _ in ranked
         )
@@ -171,7 +176,7 @@ class OnlineRetrieval:
                 print(f"Article {source['article_id']} | Created: {source['created_at'] or 'unknown'}", flush=True)
             print(f"\nCác đoạn văn liên quan\n{context}", flush=True)
         answer = self.gemini_answering(self.answer_template.format(question=question, context=context))
-        return {"answer": answer, "sources": sources}
+        return {**result, "answer": answer, "sources": sources}
 
     def retrieve_and_rag(self, question: str, *, verbose: bool = False) -> str:
         return self.answer_with_sources(question, verbose=verbose)["answer"]
