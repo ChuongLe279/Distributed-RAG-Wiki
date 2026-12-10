@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
+from threading import Lock
 
 from deltalake import DeltaTable
 from dotenv import load_dotenv
@@ -18,9 +19,22 @@ ROOT = Path(__file__).resolve().parents[2]
 # Allow direct execution: the model and collection come from src/embedding_config.py, shared with batch and streaming.
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
-from embedding_config import EMBEDDING_MODEL, MILVUS_COLLECTION, MILVUS_METRIC  # noqa: E402
+from embedding_config import EMBEDDING_MODEL, MILVUS_COLLECTION, MILVUS_METRIC, chunk_content  # noqa: E402
 
 CHUNK_FIELDS = ["article_id", "revision_id", "chunk_index", "content"]
+# Gold names the chunk columns chunk_idx and passage; renaming keeps chunk_id equal to the Milvus id.
+GOLD_FIELDS = {"article_id": "article_id", "revision_id": "revision_id", "chunk_idx": "chunk_index", "passage": "content"}
+
+
+def storage_options() -> dict[str, str]:
+    """deltalake options for the MinIO bucket that holds the Gold tables."""
+    return {
+        "AWS_ENDPOINT_URL": os.getenv("MINIO_ENDPOINT", "http://localhost:9000"),
+        "AWS_ACCESS_KEY_ID": os.getenv("MINIO_ACCESS_KEY", "minioadmin"),
+        "AWS_SECRET_ACCESS_KEY": os.getenv("MINIO_SECRET_KEY", "minioadmin"),
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+    }
 
 
 def chunk_document(row: dict) -> Document:
@@ -46,9 +60,13 @@ class OnlineRetrieval:
     embeddings: HuggingFaceEmbeddings | None = None
     parquet: str = str(ROOT / "data" / "processed" / "delta" / "chunks")
     top_k: int = 5
+    _gold_index_cache: tuple | None = field(default=None, init=False, repr=False)
+    _gold_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self):
         load_dotenv(ROOT / ".env")
+        # GOLD_CHUNK_URI=s3://lakehouse/gold/chunks makes lexical search read Gold on MinIO.
+        self.parquet = os.getenv("GOLD_CHUNK_URI", self.parquet)
         if self.top_k < 1:
             raise ValueError("top_k must be positive")
 
@@ -67,17 +85,41 @@ class OnlineRetrieval:
             prompt += "\nAvoid repeating these questions:\n" + "\n".join(queries)
         raise RuntimeError("Gemini returned fewer than five distinct alternative questions.")
 
-    def lexical_search(self, expanded_queries: list[str]) -> list[list[Document]]:
-        if not expanded_queries:
-            return []
-        rows = DeltaTable(self.parquet).to_pyarrow_table(columns=CHUNK_FIELDS).to_pylist()
+    def _gold_rows(self, table: DeltaTable) -> list[dict]:
+        rows = []
+        for row in table.to_pyarrow_table(columns=[*GOLD_FIELDS, "title"]).to_pylist():
+            renamed = {name: row[column] for column, name in GOLD_FIELDS.items()}
+            # Milvus stores the title before the passage; Gold keeps them in separate columns.
+            renamed["content"] = chunk_content(row["title"], renamed["content"] or "")
+            rows.append(renamed)
+        return rows
+
+    def _gold_index(self) -> tuple[list[Document], TfidfVectorizer, object]:
+        """TF-IDF over the Gold chunks, rebuilt only after the table gets a new Delta version."""
+        table = DeltaTable(self.parquet, storage_options=storage_options())
+        with self._gold_lock:
+            if self._gold_index_cache is None or self._gold_index_cache[0] != table.version():
+                self._gold_index_cache = (table.version(), *self._tfidf_index(self._gold_rows(table)))
+            return self._gold_index_cache[1:]
+
+    def _tfidf_index(self, rows: list[dict]) -> tuple[list[Document], TfidfVectorizer, object]:
         vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b", sublinear_tf=True)
         tokenize = vectorizer.build_tokenizer()
         documents = [chunk_document(row) for row in rows if tokenize(row["content"] or "")]
+        matrix = vectorizer.fit_transform(doc.page_content for doc in documents) if documents else None
+        return documents, vectorizer, matrix
+
+    def lexical_search(self, expanded_queries: list[str]) -> list[list[Document]]:
+        if not expanded_queries:
+            return []
+        if self.parquet.startswith("s3://"):
+            documents, vectorizer, matrix = self._gold_index()
+        else:
+            rows = DeltaTable(self.parquet).to_pyarrow_table(columns=CHUNK_FIELDS).to_pylist()
+            documents, vectorizer, matrix = self._tfidf_index(rows)
         if not documents:
             return [[] for _ in expanded_queries]
 
-        matrix = vectorizer.fit_transform(doc.page_content for doc in documents)
         scores = (vectorizer.transform(expanded_queries) @ matrix.T).tocsr() # type: ignore
         rankings = []
         for row in scores:
@@ -147,7 +189,8 @@ class OnlineRetrieval:
         semantic_ids = {doc.metadata["chunk_id"] for hits in semantic for doc in hits}
         dates_path = str(Path(self.parquet).with_name("article_creation"))
         dates = {}
-        if DeltaTable.is_deltatable(dates_path):
+        # Gold has no article_creation table, and Path() cannot hold an s3:// URI.
+        if not self.parquet.startswith("s3://") and DeltaTable.is_deltatable(dates_path):
             ids = list({doc.metadata["article_id"] for doc, _ in ranked})
             rows = DeltaTable(dates_path).to_pyarrow_table(filters=[("article_id", "in", ids)])
             dates = {row["article_id"]: row for row in rows.to_pylist()}

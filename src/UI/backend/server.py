@@ -10,7 +10,7 @@ from deltalake import DeltaTable
 
 UI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(UI.parent))
-from online.retrieval import OnlineRetrieval
+from online.retrieval import OnlineRetrieval, storage_options
 
 ASSETS = {
     "/": ("page/user.html", "text/html"),
@@ -58,10 +58,18 @@ class QuestionHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/stats":
-            delta_dir = Path(self.retrieval.parquet).parent
+            source = self.retrieval.parquet
+            if source.startswith("s3://"):
+                gold = source.rstrip("/").rpartition("/")[0]
+                tables = {"articles": f"{gold}/full_article", "chunks": f"{gold}/chunks"}
+                options = storage_options()
+            else:
+                delta_dir = Path(source).parent
+                tables = {name: str(delta_dir / name) for name in ("articles", "chunks")}
+                options = None
             try:
-                counts = {name: DeltaTable(str(delta_dir / name)).to_pyarrow_dataset()
-                          .count_rows() for name in ("articles", "chunks")}
+                counts = {name: DeltaTable(path, storage_options=options).to_pyarrow_dataset()
+                          .count_rows() for name, path in tables.items()}
             except Exception:
                 logging.exception("Could not read Delta counts")
                 self.json_reply(503, {"error": "Không đọc được số liệu từ bảng Delta."})
