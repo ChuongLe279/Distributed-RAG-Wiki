@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 from pyspark import StorageLevel
 from pyspark.sql import DataFrame, Observation
 from pyspark.sql.functions import count
@@ -66,14 +67,15 @@ class CommonPipeline:
 
     def run(self):
         persisted_frames = []
+        failed = False
         try:
-            # Reuse cleaned articles for validation, embedding and the articles table.
+            # Keep large article and chunk caches off the JVM heap while Python UDFs are running.
             print(f"Clean article")
-            clean_article = self.clean_article().persist(StorageLevel.MEMORY_AND_DISK)
+            clean_article = self.clean_article().persist(StorageLevel.DISK_ONLY)
             persisted_frames.append(clean_article)
             print(f"Split article into chunk and create chunk dataframe")
             chunk_df = self.split_article_into_chunks(clean_article).persist(
-                StorageLevel.MEMORY_AND_DISK
+                StorageLevel.DISK_ONLY
             )
             persisted_frames.append(chunk_df)
             print(f"Validate chunk dataframe")
@@ -89,9 +91,17 @@ class CommonPipeline:
             print(f"Total index = {total_index}")
             print(f"Create delta lake table for article and chunk.")
             self.create_delta_lake_table(clean_article, embedded_chunk_df)
+        except BaseException:
+            failed = True
+            raise
         finally:
             for dataframe in reversed(persisted_frames):
-                dataframe.unpersist()
+                try:
+                    dataframe.unpersist()
+                except Exception:
+                    if not failed:
+                        raise
+                    logging.warning("Could not release a Spark cache after the prefilling job failed.")
 
 if __name__ == "__main__":
     pass

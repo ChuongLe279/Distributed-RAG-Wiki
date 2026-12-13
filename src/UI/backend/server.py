@@ -10,9 +10,13 @@ from deltalake import DeltaTable
 
 UI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(UI.parent))
+<<<<<<< HEAD
 from online.retrieval import OnlineRetrieval
 sys.path.append(str(UI.parent / "offline" / "kafka_producer"))
 import new_article
+=======
+from online.retrieval import OnlineRetrieval, storage_options
+>>>>>>> 92e61d4d4a654cdd68a9267f730d82180c7b63a6
 
 ASSETS = {
     "/prefilling/user.html": ("page/prefilling/user.html", "text/html"),
@@ -71,10 +75,18 @@ class QuestionHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == "/stats":
-            delta_dir = Path(self.retrieval.parquet).parent
+            source = self.retrieval.parquet
+            if source.startswith("s3://"):
+                gold = source.rstrip("/").rpartition("/")[0]
+                tables = {"articles": f"{gold}/full_article", "chunks": f"{gold}/chunks"}
+                options = storage_options()
+            else:
+                delta_dir = Path(source).parent
+                tables = {name: str(delta_dir / name) for name in ("articles", "chunks")}
+                options = None
             try:
-                counts = {name: DeltaTable(str(delta_dir / name)).to_pyarrow_dataset()
-                          .count_rows() for name in ("articles", "chunks")}
+                counts = {name: DeltaTable(path, storage_options=options).to_pyarrow_dataset()
+                          .count_rows() for name, path in tables.items()}
             except Exception:
                 logging.exception("Could not read Delta counts")
                 self.json_reply(503, {"error": "Không đọc được số liệu từ bảng Delta."})
